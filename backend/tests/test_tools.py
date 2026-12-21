@@ -1,0 +1,45 @@
+import os
+
+from app.agents.tools import run_sandboxed_pytest, scan_diff_for_secrets_and_vulns
+
+
+def test_scan_detects_secret_and_sqli():
+    diff = (
+        "diff --git a/app.py b/app.py\n"
+        "+ api_key = 'sk-1234567890abcdefghijklmnop'\n"
+        "+ cursor.execute(f\"SELECT * FROM users WHERE id={uid}\")\n"
+        "- old_safe_line = 'ignored'\n"
+    )
+    findings = scan_diff_for_secrets_and_vulns.invoke({"diff_text": diff})
+    rule_ids = {f["rule_id"] for f in findings}
+    assert "SEC-001" in rule_ids or "SEC-002" in rule_ids
+    assert "SEC-003" in rule_ids
+    assert all(f["severity"] == "critical" for f in findings)
+
+
+def test_scan_detects_xss_and_shell_true():
+    diff = (
+        "+ subprocess.run(cmd, shell=True)\n"
+        "+ return <div dangerouslySetInnerHTML={{ __html: userInput }} />\n"
+    )
+    findings = scan_diff_for_secrets_and_vulns.invoke({"diff_text": diff})
+    rule_ids = {f["rule_id"] for f in findings}
+    assert "SEC-004" in rule_ids
+    assert "SEC-005" in rule_ids
+
+
+def test_scan_clean_diff_returns_empty():
+    diff = (
+        "+ def add(a: int, b: int) -> int:\n"
+        "+     \"\"\"Add two integers.\"\"\"\n"
+        "+     return a + b\n"
+    )
+    assert scan_diff_for_secrets_and_vulns.invoke({"diff_text": diff}) == []
+
+
+def test_pytest_runner_recursion_guard(monkeypatch):
+    monkeypatch.setenv("AOS_TEST_RUNNER_ACTIVE", "1")
+    result = run_sandboxed_pytest.invoke({"target_path": "backend/tests"})
+    assert result["status"] == "skipped"
+    assert result["exit_code"] == 0
+    assert os.environ["AOS_TEST_RUNNER_ACTIVE"] == "1"

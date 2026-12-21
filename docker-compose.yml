@@ -1,0 +1,62 @@
+services:
+  # 1. PostgreSQL: Durable state & relational storage
+  # - LangGraph uses this (via PostgresSaver) to save a snapshot after every agent step.
+  #   When HITL interrupt() pauses a PR review, its entire state lives safely here until resumed.
+  # - FastAPI also stores PR triage runs, escalation tickets, and audit logs here.
+  postgres:
+    image: postgres:16-alpine
+    container_name: aos_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-aos}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aos_password}
+      POSTGRES_DB: ${POSTGRES_DB:-agent_orchestration}
+    ports:
+      # Mapped to host port 5434 to avoid collisions with other Postgres instances on 5432/5433
+      - "5434:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-aos} -d ${POSTGRES_DB:-agent_orchestration}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # 2. Redis: Task queue broker + real-time event stream
+  # - Broker: FastAPI enqueues long-running PR review jobs here; Celery workers pull & run them.
+  # - Pub/Sub: Celery publishes each LangGraph node transition here so FastAPI can stream
+  #   live updates (SSE) to the React dashboard.
+  redis:
+    image: redis:7-alpine
+    container_name: aos_redis
+    restart: unless-stopped
+    ports:
+      # Mapped to host port 6380 to avoid collisions with other Redis instances on 6379
+      - "6380:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # 3. ChromaDB: Long-term semantic memory (Vector Store)
+  # - Stores repo coding guidelines and past PR review lessons as embeddings.
+  # - Mapped to host port 8001 so it does not conflict with FastAPI running on port 8000.
+  chromadb:
+    image: chromadb/chroma:latest
+    container_name: aos_chromadb
+    restart: unless-stopped
+    ports:
+      - "8001:8000"
+    volumes:
+      - chroma_data:/chroma/chroma
+    environment:
+      IS_PERSISTENT: "TRUE"
+      ANONYMIZED_TELEMETRY: "FALSE"
+
+volumes:
+  postgres_data:
+  redis_data:
+  chroma_data:

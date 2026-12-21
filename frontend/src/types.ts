@@ -1,0 +1,198 @@
+export interface HealthResponse {
+  status: "ok" | "degraded";
+  services: {
+    postgres: boolean;
+    redis: boolean;
+    chromadb: boolean;
+  };
+  models: {
+    supervisor: string;
+    worker: string;
+    embedding: string;
+    openai_configured: boolean;
+    anthropic_configured: boolean;
+    github_configured?: boolean;
+  };
+  guardrails: {
+    max_iterations: number;
+    hitl_confidence_threshold: number;
+    require_approval_for_critical: boolean;
+  };
+}
+
+export interface SamplePR {
+  key: string;
+  title: string;
+  description: string;
+  expected_outcome: string;
+  diff_text: string;
+}
+
+export interface RunSummary {
+  id: number;
+  thread_id: string;
+  pr_title: string;
+  status: "queued" | "running" | "awaiting_human" | "completed" | "failed" | string;
+  final_summary: string | null;
+  repo_full_name?: string | null;
+  pr_number?: number | null;
+  github_url?: string | null;
+  github_comment_url?: string | null;
+  created_at: string;
+  updated_at: string;
+  pending_escalations: number;
+}
+
+export interface SecurityFinding {
+  rule_id?: string;
+  severity: "critical" | "high" | "medium" | "low" | string;
+  line?: number;
+  snippet?: string;
+  message: string;
+  recommendation?: string;
+}
+
+export interface StyleFinding {
+  category: string;
+  severity: string;
+  message: string;
+  suggestion?: string;
+}
+
+export interface TestResults {
+  status: string;
+  exit_code: number | null;
+  summary: string;
+}
+
+export interface AuditLog {
+  id: number;
+  agent_name: string;
+  tool_name: string;
+  input_summary: string;
+  output_summary: string;
+  created_at: string;
+}
+
+export interface Escalation {
+  id: number;
+  thread_id: string;
+  run_id: number;
+  pr_title: string | null;
+  reason: string;
+  severity: string;
+  proposed_action: string;
+  status: "pending" | "approved" | "rejected" | string;
+  human_feedback: string | null;
+  created_at: string;
+  resolved_at: string | null;
+}
+
+export interface RunEvent {
+  type: string;
+  thread_id: string;
+  timestamp: string;
+  node?: string;
+  status?: string;
+  message?: string;
+  next_worker?: string;
+  iteration_count?: number;
+  confidence_score?: number;
+  security_findings_count?: number;
+  style_findings_count?: number;
+  human_decision?: string;
+  error?: string;
+  escalation?: {
+    reason?: string;
+    severity?: string;
+    proposed_action?: string;
+  };
+}
+
+export interface RunDetail {
+  id: number;
+  thread_id: string;
+  pr_title: string;
+  diff_text: string;
+  status: string;
+  final_summary: string | null;
+  repo_full_name?: string | null;
+  pr_number?: number | null;
+  github_url?: string | null;
+  github_comment_url?: string | null;
+  created_at: string;
+  updated_at: string;
+  security_findings: SecurityFinding[];
+  style_findings: StyleFinding[];
+  test_results: TestResults | null;
+  human_decision: string | null;
+  human_feedback: string | null;
+  audit_logs: AuditLog[];
+  escalations: Escalation[];
+  events: RunEvent[];
+}
+
+export interface MemoryItem {
+  id?: string;
+  text: string;
+  metadata: Record<string, unknown>;
+  distance?: number;
+}
+
+export interface TokenStatus {
+  configured: boolean;
+  preview: string | null;
+}
+
+export interface AppSettingsResponse {
+  tokens: {
+    openai_api_key: TokenStatus;
+    anthropic_api_key: TokenStatus;
+    github_token: TokenStatus;
+    github_webhook_secret: TokenStatus;
+  };
+  models: {
+    supervisor_provider: "openai" | "anthropic";
+    supervisor_model: string;
+    worker_provider: "openai" | "anthropic";
+    worker_model: string;
+    fallback_provider: "openai" | "anthropic";
+    fallback_model: string;
+    embedding_model: string;
+  };
+  guardrails: {
+    max_iterations: number;
+    hitl_confidence_threshold: number;
+    hitl_require_approval_for_critical: boolean;
+  };
+  catalog: {
+    openai: string[];
+    anthropic: string[];
+    embeddings: string[];
+  };
+}
+
+export interface UpdateSettingsPayload {
+  openai_api_key?: string;
+  anthropic_api_key?: string;
+  github_token?: string;
+  github_webhook_secret?: string;
+  clear_tokens?: string[];
+  supervisor_provider?: "openai" | "anthropic";
+  supervisor_model?: string;
+  worker_provider?: "openai" | "anthropic";
+  worker_model?: string;
+  fallback_provider?: "openai" | "anthropic";
+  fallback_model?: string;
+  embedding_model?: string;
+  max_iterations?: number;
+  hitl_confidence_threshold?: number;
+  hitl_require_approval_for_critical?: boolean;
+}
+
+export interface TokenTestResult {
+  ok: boolean;
+  target: "openai" | "anthropic" | "github";
+  latency_ms?: number;
+  message: string;
+}

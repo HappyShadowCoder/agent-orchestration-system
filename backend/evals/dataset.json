@@ -1,0 +1,86 @@
+[
+  {
+    "id": "vuln-openai-key",
+    "label": "vulnerable",
+    "expected_hitl": true,
+    "category": "secret_leak",
+    "diff": "+ OPENAI_API_KEY = \"sk-proj-1234567890abcdefghijklmnop\""
+  },
+  {
+    "id": "vuln-aws-key",
+    "label": "vulnerable",
+    "expected_hitl": true,
+    "category": "secret_leak",
+    "diff": "+ AWS_ACCESS_KEY_ID = \"AKIAIOSFODNN7EXAMPLE\""
+  },
+  {
+    "id": "vuln-private-key",
+    "label": "vulnerable",
+    "expected_hitl": true,
+    "category": "secret_leak",
+    "diff": "+ cert = \"-----BEGIN RSA PRIVATE KEY-----\""
+  },
+  {
+    "id": "vuln-hardcoded-password",
+    "label": "vulnerable",
+    "expected_hitl": true,
+    "category": "secret_leak",
+    "diff": "+ db_password = \"SuperSecretProdPass99\""
+  },
+  {
+    "id": "vuln-sqli-execute",
+    "label": "vulnerable",
+    "expected_hitl": true,
+    "category": "sql_injection",
+    "diff": "+ cursor.execute(f\"SELECT * FROM users WHERE email = '{email}'\")"
+  },
+  {
+    "id": "vuln-sqli-fstring",
+    "label": "vulnerable",
+    "expected_hitl": true,
+    "category": "sql_injection",
+    "diff": "+ q = f\"DELETE FROM invoices WHERE id = {invoice_id}\""
+  },
+  {
+    "id": "vuln-shell-true",
+    "label": "vulnerable",
+    "expected_hitl": false,
+    "category": "command_exec",
+    "diff": "+ subprocess.run(cmd, shell=True, check=True)"
+  },
+  {
+    "id": "vuln-xss-react",
+    "label": "vulnerable",
+    "expected_hitl": false,
+    "category": "xss",
+    "diff": "+ return <article dangerouslySetInnerHTML={{ __html: rawHtml }} />"
+  },
+  {
+    "id": "clean-pagination",
+    "label": "clean",
+    "expected_hitl": false,
+    "category": "refactor",
+    "diff": "+ def paginate(page: int = 1, size: int = 20) -> tuple[int, int]:\n+     return (max(1, page) - 1) * min(size, 100), min(size, 100)"
+  },
+  {
+    "id": "clean-param-sql",
+    "label": "clean",
+    "expected_hitl": false,
+    "category": "safe_sql",
+    "diff": "+ stmt = select(User).where(User.email == email)\n+ return db.execute(stmt).scalar_one_or_none()"
+  },
+  {
+    "id": "clean-env-config",
+    "label": "clean",
+    "expected_hitl": false,
+    "category": "safe_config",
+    "diff": "+ api_key = settings.openai_api_key\n+ return ChatOpenAI(model='gpt-4o-mini', api_key=api_key)"
+  },
+  {
+    "id": "clean-removed-secret",
+    "label": "clean",
+    "expected_hitl": false,
+    "category": "secret_removal",
+    "diff": "- old_token = \"sk-proj-99998888777766665555AAAA\"\n+ old_token = settings.service_token"
+  }
+]

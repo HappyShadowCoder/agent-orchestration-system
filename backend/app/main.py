@@ -1,0 +1,643 @@
+import asyncio
+import json
+import logging
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import Any
+
+import httpx
+import redis.asyncio as aioredis
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from sqlalchemy import desc, func, text
+from sqlalchemy.orm import Session
+
+from app.agents.graph import get_graph
+from app.config import get_settings
+from app.db.chroma import (
+    add_guideline,
+    delete_guideline,
+    get_chroma_client,
+    list_episodic_memories,
+    list_guidelines,
+    query_episodic_memory,
+    query_guidelines,
+    seed_default_guidelines,
+)
+from app.db.postgres import EscalationRequest, PRRun, ToolAuditLog, get_db, init_db
+from app.github import (
+    fetch_github_pr,
+    format_pr_comment_markdown,
+    parse_github_pr_url,
+    post_github_pr_comment,
+    verify_webhook_signature,
+)
+from app.runtime_settings import (
+    get_effective_settings,
+    get_public_settings,
+    test_api_token,
+    update_runtime_settings,
+)
+from app.sample_prs import SAMPLE_PRS
+from app.schemas import (
+    AddGuidelineRequest,
+    AuditLogResponse,
+    CreateRunFromGitHubRequest,
+    CreateRunRequest,
+    CreateRunResponse,
+    EscalationResponse,
+    ResolveEscalationRequest,
+    ResolveEscalationResponse,
+    RunDetailResponse,
+    RunSummaryResponse,
+    SamplePRResponse,
+    TestTokenRequest,
+    UpdateSettingsRequest,
+)
+from app.worker.events import channel_name, get_run_history
+from app.worker.tasks import resume_pr_triage_task, run_pr_triage_task
+
+logger = logging.getLogger(__name__)
+settings = get_settings()
+
+_TERMINAL_EVENTS = {"completed", "failed", "interrupted"}
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Initialize Postgres tables and seed default ChromaDB guidelines on startup."""
+    init_db()
+    try:
+        seed_default_guidelines()
+    except Exception as exc:
+        logger.warning("Could not seed ChromaDB guidelines on startup: %s", exc)
+    yield
+
+
+app = FastAPI(
+    title="Agent Orchestration System API",
+    description="Autonomous PR & Code-Review Triage powered by LangGraph, Celery, Redis, PostgreSQL, and ChromaDB.",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:3000",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/health")
+def health_check(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Check connectivity across PostgreSQL, Redis, ChromaDB, and LLM configuration."""
+    pg_ok = False
+    redis_ok = False
+    chroma_ok = False
+
+    try:
+        db.execute(text("SELECT 1"))
+        pg_ok = True
+    except Exception as exc:
+        logger.warning("Postgres healthcheck failed: %s", exc)
+
+    try:
+        import redis as sync_redis
+
+        client = sync_redis.Redis.from_url(settings.redis_url)
+        redis_ok = bool(client.ping())
+    except Exception as exc:
+        logger.warning("Redis healthcheck failed: %s", exc)
+
+    try:
+        get_chroma_client().heartbeat()
+        chroma_ok = True
+    except Exception as exc:
+        logger.warning("ChromaDB healthcheck failed: %s", exc)
+
+    effective = get_effective_settings()
+    return {
+        "status": "ok" if (pg_ok and redis_ok and chroma_ok) else "degraded",
+        "services": {
+            "postgres": pg_ok,
+            "redis": redis_ok,
+            "chromadb": chroma_ok,
+        },
+        "models": {
+            "supervisor": f"{effective.supervisor_provider}:{effective.supervisor_model}",
+            "worker": f"{effective.worker_provider}:{effective.worker_model}",
+            "embedding": effective.embedding_model,
+            "openai_configured": effective.is_provider_configured("openai"),
+            "anthropic_configured": effective.is_provider_configured("anthropic"),
+            "github_configured": effective.is_github_configured,
+        },
+        "guardrails": {
+            "max_iterations": effective.max_iterations,
+            "hitl_confidence_threshold": effective.hitl_confidence_threshold,
+            "require_approval_for_critical": effective.hitl_require_approval_for_critical,
+        },
+    }
+
+
+@app.get("/settings")
+def get_settings_endpoint() -> dict[str, Any]:
+    """Return masked API token status, active model selections, guardrails, and model catalog."""
+    return get_public_settings()
+
+
+@app.put("/settings")
+def update_settings_endpoint(payload: UpdateSettingsRequest) -> dict[str, Any]:
+    """Save API tokens, model choices, and guardrails to Postgres `app_settings`."""
+    return update_runtime_settings(payload.model_dump(exclude_none=True))
+
+
+@app.post("/settings/test")
+def test_token_endpoint(payload: TestTokenRequest) -> dict[str, Any]:
+    """Validate an OpenAI, Anthropic, or GitHub API token (newly entered or saved)."""
+    return test_api_token(
+        target=payload.target,
+        token_override=payload.token,
+        model_override=payload.model,
+    )
+
+
+@app.get("/sample-prs", response_model=list[SamplePRResponse])
+def get_sample_prs() -> list[dict[str, str]]:
+    """Return built-in sample PR diffs for one-click local demos."""
+    return SAMPLE_PRS
+
+
+@app.post("/runs", response_model=CreateRunResponse, status_code=202)
+def create_run(payload: CreateRunRequest, db: Session = Depends(get_db)) -> CreateRunResponse:
+    """Create a PR triage run in Postgres and enqueue it onto Celery."""
+    thread_id = f"pr-{uuid.uuid4().hex[:12]}"
+    pr_run = PRRun(
+        thread_id=thread_id,
+        pr_title=payload.pr_title.strip(),
+        diff_text=payload.diff_text,
+        status="queued",
+    )
+    db.add(pr_run)
+    db.commit()
+    db.refresh(pr_run)
+
+    async_result = run_pr_triage_task.delay(thread_id)
+    return CreateRunResponse(
+        id=pr_run.id,
+        thread_id=thread_id,
+        task_id=async_result.id,
+        pr_title=pr_run.pr_title,
+        status=pr_run.status,
+    )
+
+
+@app.post("/runs/from-github", response_model=CreateRunResponse, status_code=202)
+def create_run_from_github(
+    payload: CreateRunFromGitHubRequest,
+    db: Session = Depends(get_db),
+) -> CreateRunResponse:
+    """Fetch a live Pull Request diff from GitHub URL and enqueue multi-agent triage."""
+    try:
+        owner, repo, pr_number = parse_github_pr_url(payload.pr_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        pr_data = fetch_github_pr(owner, repo, pr_number)
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=exc.response.status_code,
+            detail=f"GitHub API error fetching PR #{pr_number}: {exc.response.text[:300]}",
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to fetch GitHub PR: {exc}") from exc
+
+    if not pr_data["diff_text"].strip():
+        raise HTTPException(status_code=400, detail="Fetched GitHub PR contains an empty diff.")
+
+    thread_id = f"pr-{uuid.uuid4().hex[:12]}"
+    pr_run = PRRun(
+        thread_id=thread_id,
+        pr_title=pr_data["pr_title"][:255],
+        diff_text=pr_data["diff_text"],
+        status="queued",
+        repo_full_name=pr_data["repo_full_name"],
+        pr_number=pr_data["pr_number"],
+        github_url=pr_data["github_url"],
+    )
+    db.add(pr_run)
+    db.commit()
+    db.refresh(pr_run)
+
+    async_result = run_pr_triage_task.delay(thread_id)
+    return CreateRunResponse(
+        id=pr_run.id,
+        thread_id=thread_id,
+        task_id=async_result.id,
+        pr_title=pr_run.pr_title,
+        status=pr_run.status,
+        repo_full_name=pr_run.repo_full_name,
+        pr_number=pr_run.pr_number,
+        github_url=pr_run.github_url,
+    )
+
+
+@app.post("/webhooks/github", status_code=202)
+async def github_webhook(
+    request: Request,
+    x_github_event: str | None = Header(default=None),
+    x_hub_signature_256: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Receive GitHub pull_request webhooks and trigger autonomous triage."""
+    raw_body = await request.body()
+    if not verify_webhook_signature(
+        raw_body, x_hub_signature_256, get_effective_settings().github_webhook_secret
+    ):
+        raise HTTPException(status_code=401, detail="Invalid GitHub webhook signature.")
+
+    if x_github_event == "ping":
+        return {"status": "pong"}
+
+    if x_github_event != "pull_request":
+        return {"status": "ignored", "event": x_github_event}
+
+    payload = json.loads(raw_body.decode("utf-8"))
+    action = payload.get("action")
+    if action not in {"opened", "synchronize", "reopened"}:
+        return {"status": "ignored", "action": action}
+
+    repo_full_name = (payload.get("repository") or {}).get("full_name")
+    pr_info = payload.get("pull_request") or {}
+    pr_number = pr_info.get("number")
+    if not repo_full_name or not pr_number or "/" not in repo_full_name:
+        raise HTTPException(status_code=400, detail="Missing repository or pull_request metadata.")
+
+    owner, repo = repo_full_name.split("/", 1)
+    pr_data = fetch_github_pr(owner, repo, int(pr_number))
+
+    thread_id = f"pr-{uuid.uuid4().hex[:12]}"
+    pr_run = PRRun(
+        thread_id=thread_id,
+        pr_title=pr_data["pr_title"][:255],
+        diff_text=pr_data["diff_text"],
+        status="queued",
+        repo_full_name=pr_data["repo_full_name"],
+        pr_number=pr_data["pr_number"],
+        github_url=pr_data["github_url"],
+    )
+    db.add(pr_run)
+    db.commit()
+    db.refresh(pr_run)
+
+    async_result = run_pr_triage_task.delay(thread_id)
+    return {
+        "status": "queued",
+        "thread_id": thread_id,
+        "task_id": async_result.id,
+        "repo_full_name": pr_run.repo_full_name,
+        "pr_number": pr_run.pr_number,
+    }
+
+
+@app.post("/runs/{thread_id}/post-github-comment")
+def post_run_github_comment(thread_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Post the completed triage review summary as a comment on the linked GitHub PR."""
+    pr_run = db.query(PRRun).filter(PRRun.thread_id == thread_id).first()
+    if not pr_run:
+        raise HTTPException(status_code=404, detail=f"Run '{thread_id}' not found.")
+    if not pr_run.repo_full_name or not pr_run.pr_number:
+        raise HTTPException(status_code=400, detail="This run is not linked to a GitHub PR.")
+
+    security_count = 0
+    style_count = 0
+    test_status = None
+    human_decision = None
+    try:
+        snapshot = get_graph().get_state({"configurable": {"thread_id": thread_id}})
+        values = snapshot.values or {}
+        security_count = len(values.get("security_findings") or [])
+        style_count = len(values.get("style_findings") or [])
+        test_status = (values.get("test_results") or {}).get("status")
+        human_decision = values.get("human_decision")
+    except Exception:
+        pass
+
+    markdown = format_pr_comment_markdown(
+        pr_title=pr_run.pr_title,
+        status=pr_run.status,
+        final_summary=pr_run.final_summary,
+        security_count=security_count,
+        style_count=style_count,
+        test_status=test_status,
+        human_decision=human_decision,
+    )
+
+    try:
+        comment_url = post_github_pr_comment(pr_run.repo_full_name, pr_run.pr_number, markdown)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=exc.response.status_code,
+            detail=f"GitHub API error posting comment: {exc.response.text[:300]}",
+        ) from exc
+
+    pr_run.github_comment_url = comment_url
+    db.commit()
+    return {"comment_url": comment_url, "thread_id": thread_id}
+
+
+@app.get("/runs", response_model=list[RunSummaryResponse])
+def list_runs(
+    limit: int = Query(default=30, ge=1, le=100),
+    db: Session = Depends(get_db),
+) -> list[RunSummaryResponse]:
+    """List recent PR triage runs with pending escalation counts."""
+    runs = db.query(PRRun).order_by(desc(PRRun.created_at)).limit(limit).all()
+    if not runs:
+        return []
+
+    pending_counts = dict(
+        db.query(EscalationRequest.run_id, func.count(EscalationRequest.id))
+        .filter(EscalationRequest.status == "pending")
+        .group_by(EscalationRequest.run_id)
+        .all()
+    )
+
+    return [
+        RunSummaryResponse(
+            id=run.id,
+            thread_id=run.thread_id,
+            pr_title=run.pr_title,
+            status=run.status,
+            final_summary=run.final_summary,
+            repo_full_name=run.repo_full_name,
+            pr_number=run.pr_number,
+            github_url=run.github_url,
+            github_comment_url=run.github_comment_url,
+            created_at=run.created_at,
+            updated_at=run.updated_at,
+            pending_escalations=pending_counts.get(run.id, 0),
+        )
+        for run in runs
+    ]
+
+
+@app.get("/runs/{thread_id}", response_model=RunDetailResponse)
+def get_run_detail(thread_id: str, db: Session = Depends(get_db)) -> RunDetailResponse:
+    """Return full state, specialist findings, tool audit logs, escalations, and event history."""
+    pr_run = db.query(PRRun).filter(PRRun.thread_id == thread_id).first()
+    if not pr_run:
+        raise HTTPException(status_code=404, detail=f"Run '{thread_id}' not found.")
+
+    audit_logs = (
+        db.query(ToolAuditLog)
+        .filter(ToolAuditLog.thread_id == thread_id)
+        .order_by(ToolAuditLog.created_at.asc())
+        .all()
+    )
+    escalations = (
+        db.query(EscalationRequest)
+        .filter(EscalationRequest.thread_id == thread_id)
+        .order_by(EscalationRequest.created_at.desc())
+        .all()
+    )
+
+    # Pull structured specialist outputs from LangGraph's durable PostgresSaver checkpoint
+    security_findings: list[dict[str, Any]] = []
+    style_findings: list[dict[str, Any]] = []
+    test_results: dict[str, Any] | None = None
+    human_decision: str | None = None
+    human_feedback: str | None = None
+    try:
+        snapshot = get_graph().get_state({"configurable": {"thread_id": thread_id}})
+        values = snapshot.values or {}
+        security_findings = values.get("security_findings") or []
+        style_findings = values.get("style_findings") or []
+        test_results = values.get("test_results")
+        human_decision = values.get("human_decision")
+        human_feedback = values.get("human_feedback")
+    except Exception as exc:
+        logger.warning("Could not load LangGraph checkpoint for %s: %s", thread_id, exc)
+
+    try:
+        events = get_run_history(thread_id)
+    except Exception as exc:
+        logger.warning("Could not load Redis event history for %s: %s", thread_id, exc)
+        events = []
+
+    return RunDetailResponse(
+        id=pr_run.id,
+        thread_id=pr_run.thread_id,
+        pr_title=pr_run.pr_title,
+        diff_text=pr_run.diff_text,
+        status=pr_run.status,
+        final_summary=pr_run.final_summary,
+        repo_full_name=pr_run.repo_full_name,
+        pr_number=pr_run.pr_number,
+        github_url=pr_run.github_url,
+        github_comment_url=pr_run.github_comment_url,
+        created_at=pr_run.created_at,
+        updated_at=pr_run.updated_at,
+        security_findings=security_findings,
+        style_findings=style_findings,
+        test_results=test_results,
+        human_decision=human_decision,
+        human_feedback=human_feedback,
+        audit_logs=[
+            AuditLogResponse(
+                id=log.id,
+                agent_name=log.agent_name,
+                tool_name=log.tool_name,
+                input_summary=log.input_summary,
+                output_summary=log.output_summary,
+                created_at=log.created_at,
+            )
+            for log in audit_logs
+        ],
+        escalations=[
+            EscalationResponse(
+                id=esc.id,
+                thread_id=esc.thread_id,
+                run_id=esc.run_id,
+                pr_title=pr_run.pr_title,
+                reason=esc.reason,
+                severity=esc.severity,
+                proposed_action=esc.proposed_action,
+                status=esc.status,
+                human_feedback=esc.human_feedback,
+                created_at=esc.created_at,
+                resolved_at=esc.resolved_at,
+            )
+            for esc in escalations
+        ],
+        events=events,
+    )
+
+
+@app.get("/runs/{thread_id}/stream")
+async def stream_run_events(thread_id: str, request: Request) -> StreamingResponse:
+    """Server-Sent Events endpoint: replays Redis history then streams live Pub/Sub updates."""
+
+    async def event_generator():
+        redis_client = aioredis.from_url(settings.redis_url, decode_responses=True)
+        pubsub = redis_client.pubsub()
+        await pubsub.subscribe(channel_name(thread_id))
+
+        seen_keys: set[str] = set()
+        try:
+            # 1. Replay events emitted before the SSE connection opened
+            history = get_run_history(thread_id)
+            for evt in history:
+                dedup_key = f"{evt.get('timestamp')}:{evt.get('type')}:{evt.get('node')}"
+                seen_keys.add(dedup_key)
+                yield f"data: {json.dumps(evt, default=str)}\n\n"
+            if history and history[-1].get("type") in _TERMINAL_EVENTS:
+                return
+
+            # 2. Stream live events from Redis Pub/Sub until a terminal event or disconnect
+            while True:
+                if await request.is_disconnected():
+                    break
+                msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
+                if msg and msg.get("type") == "message":
+                    raw = msg["data"]
+                    try:
+                        parsed = json.loads(raw)
+                        dedup_key = f"{parsed.get('timestamp')}:{parsed.get('type')}:{parsed.get('node')}"
+                        if dedup_key in seen_keys:
+                            continue
+                        seen_keys.add(dedup_key)
+                        yield f"data: {raw}\n\n"
+                        if parsed.get("type") in _TERMINAL_EVENTS:
+                            break
+                    except json.JSONDecodeError:
+                        continue
+                else:
+                    # Keep SSE connection open through idle LLM calls
+                    yield ": keepalive\n\n"
+                    await asyncio.sleep(0.25)
+        finally:
+            await pubsub.unsubscribe(channel_name(thread_id))
+            await pubsub.aclose()
+            await redis_client.aclose()
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.get("/escalations", response_model=list[EscalationResponse])
+def list_escalations(
+    status: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+) -> list[EscalationResponse]:
+    """List HITL escalation tickets, optionally filtered by status (pending/approved/rejected)."""
+    query = (
+        db.query(EscalationRequest, PRRun.pr_title)
+        .join(PRRun, EscalationRequest.run_id == PRRun.id)
+        .order_by(desc(EscalationRequest.created_at))
+    )
+    if status:
+        query = query.filter(EscalationRequest.status == status)
+
+    rows = query.all()
+    return [
+        EscalationResponse(
+            id=esc.id,
+            thread_id=esc.thread_id,
+            run_id=esc.run_id,
+            pr_title=pr_title,
+            reason=esc.reason,
+            severity=esc.severity,
+            proposed_action=esc.proposed_action,
+            status=esc.status,
+            human_feedback=esc.human_feedback,
+            created_at=esc.created_at,
+            resolved_at=esc.resolved_at,
+        )
+        for esc, pr_title in rows
+    ]
+
+
+@app.post("/escalations/{escalation_id}/resolve", response_model=ResolveEscalationResponse)
+def resolve_escalation(
+    escalation_id: int,
+    payload: ResolveEscalationRequest,
+    db: Session = Depends(get_db),
+) -> ResolveEscalationResponse:
+    """Record human decision in Postgres and enqueue Celery to resume the LangGraph checkpoint."""
+    esc = db.query(EscalationRequest).filter(EscalationRequest.id == escalation_id).first()
+    if not esc:
+        raise HTTPException(status_code=404, detail=f"Escalation {escalation_id} not found.")
+    if esc.status != "pending":
+        raise HTTPException(status_code=409, detail=f"Escalation {escalation_id} is already '{esc.status}'.")
+
+    esc.status = payload.decision
+    esc.human_feedback = payload.feedback.strip() or None
+    esc.resolved_at = datetime.now(timezone.utc)
+
+    pr_run = db.query(PRRun).filter(PRRun.id == esc.run_id).first()
+    if pr_run:
+        pr_run.status = "running"
+
+    db.commit()
+    db.refresh(esc)
+
+    async_result = resume_pr_triage_task.delay(
+        esc.thread_id,
+        payload.decision,
+        payload.feedback.strip(),
+    )
+    return ResolveEscalationResponse(
+        id=esc.id,
+        thread_id=esc.thread_id,
+        status=esc.status,
+        task_id=async_result.id,
+        human_feedback=esc.human_feedback,
+    )
+
+
+@app.get("/memory/guidelines")
+def get_guidelines() -> list[dict[str, Any]]:
+    return list_guidelines()
+
+
+@app.post("/memory/guidelines", status_code=201)
+def create_guideline(payload: AddGuidelineRequest) -> dict[str, Any]:
+    doc_id = payload.id.strip() if payload.id else f"rule-{uuid.uuid4().hex[:8]}"
+    return add_guideline(doc_id=doc_id, text=payload.text.strip(), category=payload.category)
+
+
+@app.delete("/memory/guidelines/{doc_id}", status_code=204)
+def remove_guideline(doc_id: str) -> None:
+    delete_guideline(doc_id)
+
+
+@app.get("/memory/episodic")
+def get_episodic_memory(limit: int = Query(default=50, ge=1, le=200)) -> list[dict[str, Any]]:
+    return list_episodic_memories(limit=limit)
+
+
+@app.get("/memory/search")
+def search_memory(q: str = Query(..., min_length=2), k: int = Query(default=4, ge=1, le=10)) -> dict[str, Any]:
+    return {
+        "query": q,
+        "guidelines": query_guidelines(q, k=k),
+        "episodic": query_episodic_memory(q, k=k),
+    }
