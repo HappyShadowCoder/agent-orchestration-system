@@ -23,6 +23,7 @@ from app.repo_config import (
     matching_path_instructions,
     parse_repo_config,
 )
+from app.repo_context import fetch_and_build_repo_context
 from app.runtime_settings import get_effective_settings as get_settings
 from app.sandbox import run_target_repo_tests
 
@@ -236,6 +237,45 @@ class StyleReview(BaseModel):
     summary: str
 
 
+def repo_context_node(state: AgentState) -> dict:
+    """Fetch full changed files, callers, and referenced definitions once before parallel fan-out.
+
+    Gracefully returns empty context for paste-a-diff runs (no GitHub repo attached).
+    """
+    thread_id = state["thread_id"]
+    _cfg, db_repo, db_pr = _load_run_context(thread_id)
+    repo_full_name = state.get("repo_full_name") or db_repo
+    pr_number = state.get("pr_number") if state.get("pr_number") is not None else db_pr
+
+    if not repo_full_name:
+        return {"repo_context": ""}
+
+    settings = get_settings()
+    ctx = fetch_and_build_repo_context(
+        repo_full_name=repo_full_name,
+        pr_number=pr_number,
+        diff_text=state["diff_text"],
+        github_token=settings.github_token if settings.is_github_configured else None,
+    )
+    rendered = ctx.format_for_prompt()
+    stats = ctx.stats()
+    try:
+        log_tool_call(
+            thread_id=thread_id,
+            agent_name="repo_context",
+            tool_name="fetch_and_build_repo_context",
+            input_summary=f"{repo_full_name}#{pr_number or 'head'}",
+            output_summary=(
+                f"files={stats['files_loaded']}, callers={stats['callers_found']}, "
+                f"defs={stats['definitions_found']}, truncated={stats['truncated_files']}"
+                + (f" ({ctx.note})" if ctx.note else "")
+            ),
+        )
+    except Exception:
+        pass
+    return {"repo_context": rendered}
+
+
 def security_node(state: AgentState) -> dict:
     """Security Agent: runs static AST/regex checks plus chunked, evidence-grounded LLM review."""
     settings = get_settings()
@@ -281,6 +321,8 @@ def security_node(state: AgentState) -> dict:
                         "- Unsafe deserialization, path traversal, SSRF, cryptographic weaknesses, or secrets leaked in logs.\n"
                         "- Missing request authentication or signature verification on external endpoints "
                         "(do NOT flag internal helper functions that are invoked after a verifier).\n"
+                        "Use the Repository Context section (when provided) to verify whether auth/ownership checks, "
+                        "input validation, or error handling are enforced in callers or helper definitions before raising an issue.\n"
                         "Severity calibration: injection/RCE/hardcoded secrets/path traversal are `critical`; "
                         "auth bypass/IDOR/SSRF/timing attacks/secret logging are `high` or `critical`.\n"
                         "Respect any past false-positive corrections provided.\n"
@@ -294,7 +336,8 @@ def security_node(state: AgentState) -> dict:
                         f"Static Findings: {json.dumps(static_findings)}\n"
                         f"Path-Specific Repo Instructions: {json.dumps(path_notes)}\n"
                         f"Past Lessons / False Positives: {json.dumps(past_lessons)}\n\n"
-                        f"Diff:\n{chunk}"
+                        + (f"Repository Context:\n{state['repo_context']}\n\n" if state.get("repo_context") else "")
+                        + f"Diff:\n{chunk}"
                     )
                 ),
             ]
@@ -427,6 +470,8 @@ def performance_style_node(state: AgentState) -> dict:
                         "- Performance regressions such as repeated queries inside loops or blocking I/O inside async functions.\n"
                         "- Broad exception handlers that hide failures or return misleading success responses.\n"
                         "- Missing input validation or missing type annotations when actually absent on that signature.\n"
+                        "Use the Repository Context section (when provided) to check callers and referenced helper definitions "
+                        "before flagging missing checks or style mismatches.\n"
                         "Evidence rule: EVERY finding MUST copy an exact added line verbatim from this diff chunk into `snippet`—findings "
                         "without a matching line are automatically discarded. Include `file_path` and a concise `suggested_fix` when applicable. "
                         "Do not emit duplicate findings."
@@ -439,7 +484,8 @@ def performance_style_node(state: AgentState) -> dict:
                         f"Path-Specific Repo Instructions: {json.dumps(path_notes)}\n"
                         f"Repo Guidelines: {json.dumps(memory_context['guidelines'])}\n"
                         f"Past PR Lessons: {json.dumps(memory_context['past_lessons'])}\n\n"
-                        f"Diff:\n{chunk}"
+                        + (f"Repository Context:\n{state['repo_context']}\n\n" if state.get("repo_context") else "")
+                        + f"Diff:\n{chunk}"
                     )
                 ),
             ]

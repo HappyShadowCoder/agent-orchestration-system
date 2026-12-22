@@ -7,7 +7,12 @@ from langgraph.graph.state import CompiledStateGraph
 
 from app.agents.state import AgentState
 from app.agents.supervisor import hitl_escalation_node, supervisor_node
-from app.agents.workers import performance_style_node, security_node, test_runner_node
+from app.agents.workers import (
+    performance_style_node,
+    repo_context_node,
+    security_node,
+    test_runner_node,
+)
 from app.db.postgres import get_checkpointer
 
 
@@ -21,28 +26,29 @@ def _route_from_supervisor(state: AgentState) -> str:
 def build_graph(checkpointer: BaseCheckpointSaver | None = None) -> CompiledStateGraph:
     """Assemble and compile the parallel PR triage StateGraph.
 
-    Topology (deterministic fan-out / fan-in — zero wasted LLM routing hops):
-        START ─┬─> security ──────────┐
-               ├─> performance_style ─┼─> supervisor ─┬─> hitl_escalation ─> supervisor
-               └─> test_runner ───────┘               └─> END
+    Topology (context fetched once, then deterministic fan-out / fan-in):
+        START -> repo_context ─┬─> security ──────────┐
+                               ├─> performance_style ─┼─> supervisor ─┬─> hitl_escalation ─> supervisor
+                               └─> test_runner ───────┘               └─> END
 
-    All three independent workers execute concurrently in one superstep and return
-    disjoint state keys (`security_findings`, `style_findings`, `test_results`).
-    The deterministic `supervisor` coordinator enforces the HITL gate via
-    `interrupt()`, generates the final Walkthrough, and persists episodic memory.
+    `repo_context` shallow-clones the PR head once (skipped for pasted diffs) so
+    all reviewers see full changed files, callers, and helper definitions.
     """
     builder = StateGraph(AgentState)
 
+    builder.add_node("repo_context", repo_context_node)
     builder.add_node("security", security_node)
     builder.add_node("performance_style", performance_style_node)
     builder.add_node("test_runner", test_runner_node)
     builder.add_node("supervisor", supervisor_node)
     builder.add_node("hitl_escalation", hitl_escalation_node)
 
-    # Parallel fan-out: all three specialists start together
-    builder.add_edge(START, "security")
-    builder.add_edge(START, "performance_style")
-    builder.add_edge(START, "test_runner")
+    builder.add_edge(START, "repo_context")
+
+    # Parallel fan-out: all three specialists start together with shared repo_context
+    builder.add_edge("repo_context", "security")
+    builder.add_edge("repo_context", "performance_style")
+    builder.add_edge("repo_context", "test_runner")
 
     # Fan-in: once all three finish, the coordinator evaluates HITL & summarizes
     builder.add_edge(["security", "performance_style", "test_runner"], "supervisor")
@@ -83,6 +89,7 @@ def make_initial_state(
         "diff_text": diff_text,
         "repo_full_name": repo_full_name,
         "pr_number": pr_number,
+        "repo_context": None,
         "next_worker": "supervisor",
         "iteration_count": 0,
         "confidence_score": 1.0,

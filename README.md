@@ -14,7 +14,7 @@
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/pytest-36_passing-22C55E?style=flat-square" alt="36 tests passing" />
+    <img src="https://img.shields.io/badge/pytest-40_passing-22C55E?style=flat-square" alt="40 tests passing" />
     <img src="https://img.shields.io/badge/architecture-Parallel_Fan--Out-F97316?style=flat-square" alt="Parallel Fan-Out" />
     <img src="https://img.shields.io/badge/tokens_at_rest-Fernet_Encrypted-F59E0B?style=flat-square" alt="Fernet encrypted" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-52525B?style=flat-square" alt="MIT License" /></a>
@@ -42,7 +42,9 @@ Instead of a single-prompt LLM demo, it coordinates specialized agents under a *
 
 | Capability | What It Does |
 | --- | --- |
-| **Parallel Fan-Out Orchestration** | LangGraph runs `Security`, `Performance & Style`, and `Test-Runner` **concurrently in one superstep**, then hands off to a deterministic coordinator for the **HITL Gate**, Walkthrough, and memory storage—eliminating unnecessary sequential LLM routing calls. |
+| **Parallel Fan-Out Orchestration** | LangGraph fetches repository context once, then runs `Security`, `Performance & Style`, and `Test-Runner` **concurrently in one superstep**, handing off to a deterministic coordinator for the **HITL Gate**, Walkthrough, and memory storage. |
+| **Repository Context** | AST-guided collector (`repo_context.py`) loads **full changed Python files**, **callers** elsewhere in the repo, and **referenced helper definitions**—so reviewers can verify whether ownership, auth, or validation already happens outside the diff hunk. |
+| **One-Click GitHub Action** | Reusable composite Action (`action.yml` + standalone `cli_review.py`) reviews PRs automatically and posts inline ```` ```suggestion ```` comments with **zero dashboard, Postgres, Redis, or Celery required**. |
 | **Per-File Diff Chunking** | Splits large multi-file PRs along `diff --git` boundaries and explicitly reports any `omitted_chars` past the 8-chunk LLM cap instead of silently truncating. |
 | **Isolated Target-Repo Test Runner** | Shallow-clones the PR head and executes its `pytest` suite inside an ephemeral **non-root (`65534:65534`), `--cap-drop ALL`, `no-new-privileges`, `--network none`, read-only** Docker container (`Dockerfile.sandbox` → `AOS_SANDBOX_IMAGE`) with `docker kill` on timeout. Verified locally against a synthetic 4-test repo (caught non-root UID, blocked network & `/repo` writes, and reported deliberate failure); arbitrary repo dependencies still require a pre-built image. Paste-a-diff runs honestly skip tests. |
 | **CodeRabbit-Style Walkthrough** | AI-generated plain-English summary with **Review Effort (`1–5`)**, **Merge Risk (`minimal → critical`)**, **What Changed**, **Key Risks**, **Changed Files** table, and auto-rendered **Mermaid Sequence Diagrams**. |
@@ -102,7 +104,38 @@ A real run against a temporary stdlib-only PR (`Qurating-Reimplementation#4`) wi
   - Set `AOS_API_KEY` before exposing FastAPI beyond localhost. The React dashboard sends `Authorization: Bearer <key>` on API calls and uses `fetch` + `ReadableStream` for SSE (prompting once via a `sessionStorage` unlock modal on `401`).
   - Integration tests require PostgreSQL running (`docker compose up -d`).
 
-## Quickstart
+## One-Click GitHub Action (No Dashboard Required)
+
+Drop `.github/workflows/diffgate.yml` into any Python repository (template at [`.github/workflows/diffgate-review.example.yml`](.github/workflows/diffgate-review.example.yml)):
+
+```yaml
+name: DiffGate PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: HappyShadowCoder/agent-orchestration-system@main
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          model: gpt-4o
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+```
+
+The Action runs `backend/app/cli_review.py` directly against `$GITHUB_WORKSPACE` (giving the reviewer full changed files, callers, and helper definitions) and posts inline PR comments + ```` ```suggestion ```` blocks automatically—no database, queue, or dashboard server needed.
+
+## Quickstart (Full Dashboard + HITL)
 
 ### One-Command Start (Recommended)
 
@@ -209,13 +242,17 @@ agent-orchestration-system/
 │   │   ├── runtime_settings.py   # DB overrides, token tests, model metadata guide
 │   │   ├── github.py             # Diff line parser, inline review poster, webhook HMAC
 │   │   ├── repo_config.py        # Safe .aos.yml / .coderabbit.yaml parser & path filters
+│   │   ├── repo_context.py       # AST full-file, caller & helper-definition collector
+│   │   ├── cli_review.py         # Standalone zero-DB runner for GitHub Actions
 │   │   ├── sandbox.py            # Isolated --network none Docker target-PR test runner
 │   │   ├── db/                   # SQLAlchemy models, PostgresSaver, ChromaDB client
 │   │   ├── llm/router.py         # OpenAI / Anthropic factory with fallback
 │   │   ├── agents/               # State, parallel fan-out graph, coordinator, chunked grounded workers
 │   │   └── worker/               # Celery app, tasks, Redis Pub/Sub & replay list
 │   ├── evals/                    # Static sanity suite + held-out single-LLM vs multi-agent harness
-│   └── tests/                    # 36 unit & integration tests (DB tests require Postgres)
+│   └── tests/                    # 40 unit & integration tests (DB tests require Postgres)
+├── action.yml                    # Reusable composite GitHub Action
+├── .github/workflows/            # Copy-paste PR review workflow template
 └── frontend/
     └── src/                      # React 19 + Vite + Tailwind v4 dark/orange dashboard
 ```

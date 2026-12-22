@@ -138,7 +138,11 @@ def mask_secret(value: str | None) -> str | None:
 
 def _load_db_overrides() -> dict[str, str]:
     """Read dynamic runtime settings stored in Postgres `app_settings`."""
-    from app.db.postgres import AppSetting, SessionLocal
+    try:
+        from app.db.postgres import AppSetting, SessionLocal
+    except Exception:
+        # Standalone CLI / GitHub Action mode runs purely from env vars without DB packages
+        return {}
 
     db = SessionLocal()
     try:

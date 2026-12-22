@@ -1,0 +1,62 @@
+name: "DiffGate PR Review"
+description: "Automatically review pull requests with repository context (full changed files, callers, definitions) and post inline suggestions."
+branding:
+  icon: "git-pull-request"
+  color: "orange"
+
+inputs:
+  openai-api-key:
+    description: "OpenAI API key for LLM review (provide either openai-api-key or anthropic-api-key)."
+    required: false
+    default: ""
+  anthropic-api-key:
+    description: "Anthropic API key for LLM review (alternative to openai-api-key)."
+    required: false
+    default: ""
+  model:
+    description: "Model name to use for review (e.g. gpt-4o, claude-sonnet-4-20250514)."
+    required: false
+    default: "gpt-4o"
+  provider:
+    description: "LLM provider: openai or anthropic."
+    required: false
+    default: "openai"
+  github-token:
+    description: "GitHub token with pull-requests:write permission."
+    required: false
+    default: "${{ github.token }}"
+  dry-run:
+    description: "If 'true', print review output instead of posting to GitHub."
+    required: false
+    default: "false"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.11"
+
+    - name: Install DiffGate CLI dependencies
+      shell: bash
+      run: |
+        pip install --quiet --no-cache-dir \
+          httpx pyyaml pydantic pydantic-settings cryptography \
+          langchain-core langchain-openai langchain-anthropic
+
+    - name: Run DiffGate PR Review
+      shell: bash
+      env:
+        PYTHONPATH: "${{ github.action_path }}/backend"
+        OPENAI_API_KEY: ${{ inputs.openai-api-key }}
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
+        WORKER_PROVIDER: ${{ inputs.provider }}
+        WORKER_MODEL: ${{ inputs.model }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        EXTRA_FLAGS=""
+        if [ "${{ inputs.dry-run }}" = "true" ]; then
+          EXTRA_FLAGS="--dry-run"
+        fi
+        python -m app.cli_review --workspace "${{ github.workspace }}" $EXTRA_FLAGS

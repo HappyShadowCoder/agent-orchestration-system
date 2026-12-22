@@ -29,6 +29,8 @@ class AgentState(TypedDict):
     diff_text: str
     repo_full_name: str | None
     pr_number: int | None
+    # AST-guided full changed files, callers, and referenced helper definitions
+    repo_context: str | None
 
     # --- Supervisor Routing & Guardrails ---
     next_worker: WorkerRoute
