@@ -32,18 +32,14 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
         <button
           type="button"
           onClick={copy}
-          className="inline-flex items-center gap-1 text-[10px] font-mono text-[#8B8B95] hover:text-[#F5F5F4] transition-colors"
+          className="inline-flex items-center justify-center p-1 text-[#8B8B95] hover:text-[#F5F5F4] transition-colors"
+          title={copied ? "Copied" : "Copy code"}
+          aria-label={copied ? "Copied" : "Copy code"}
         >
           {copied ? (
-            <>
-              <Check weight="bold" className="w-3 h-3 text-[#FB923C]" />
-              Copied
-            </>
+            <Check weight="bold" className="w-3.5 h-3.5 text-[#FB923C]" />
           ) : (
-            <>
-              <Copy weight="regular" className="w-3 h-3" />
-              Copy
-            </>
+            <Copy weight="regular" className="w-3.5 h-3.5" />
           )}
         </button>
       </div>

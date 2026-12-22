@@ -57,6 +57,7 @@ export interface SecurityFinding {
 export interface StyleFinding {
   category: string;
   severity: string;
+  line?: number;
   file_path?: string | null;
   snippet?: string | null;
   message: string;

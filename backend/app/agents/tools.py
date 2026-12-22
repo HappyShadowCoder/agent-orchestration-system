@@ -77,12 +77,47 @@ _SECURITY_PATTERNS: list[tuple[str, str, re.Pattern[str], str]] = [
         "SEC-009",
         "medium",
         re.compile(
-            r"""return\s+.*\b(provided|token|secret|password|signature|digest)\b\s*==\s*""",
+            r"""\b(provided_sig|provided|sig|signature|token|secret|password|digest)\w*\s*==\s*""",
             re.IGNORECASE,
         ),
         "Secret/token compared with '=='; use hmac.compare_digest() to prevent timing attacks.",
     ),
 ]
+
+
+def _scan_multiline_sqli(added_lines: list[tuple[int, str]], existing_lines: set[int]) -> list[dict[str, Any]]:
+    """Catch SQL queries constructed across multiple lines with .format(), %, or f-strings."""
+    findings: list[dict[str, Any]] = []
+    sql_keyword_re = re.compile(r"""\b(SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b""", re.IGNORECASE)
+    unsafe_tail_re = re.compile(r"""(\.format\s*\(|["']\s*%\s*[^=\s]|["']\s*\+\s*[a-zA-Z_])""")
+    n = len(added_lines)
+    for i in range(n):
+        line_no, text = added_lines[i]
+        if line_no in existing_lines or not sql_keyword_re.search(text):
+            continue
+        window = added_lines[i : min(i + 6, n)]
+        joined = " ".join(t.strip() for _, t in window)
+        # Only inspect windows that stay inside the same expression block
+        if unsafe_tail_re.search(joined):
+            # Prefer reporting the line containing .format( / % / + when present
+            report_line, report_snip = line_no, text.strip()[:120]
+            for w_line, w_text in window:
+                if unsafe_tail_re.search(w_text):
+                    report_line, report_snip = w_line, w_text.strip()[:120]
+                    break
+            if report_line not in existing_lines and line_no not in existing_lines:
+                existing_lines.add(report_line)
+                existing_lines.add(line_no)
+                findings.append(
+                    {
+                        "rule_id": "SEC-003",
+                        "severity": "critical",
+                        "line": report_line,
+                        "snippet": report_snip,
+                        "message": "Potential SQL injection via multi-line string formatting/interpolation.",
+                    }
+                )
+    return findings
 
 
 def _scan_python_ast_added_lines(
@@ -187,6 +222,8 @@ def scan_diff_for_secrets_and_vulns(diff_text: str) -> list[dict[str, Any]]:
                         "message": message,
                     }
                 )
+    sqli_lines = {int(f["line"]) for f in findings if f.get("rule_id") == "SEC-003" and f.get("line")}
+    findings.extend(_scan_multiline_sqli(added_lines, sqli_lines))
     findings.extend(_scan_python_ast_added_lines(added_lines))
     return findings
 

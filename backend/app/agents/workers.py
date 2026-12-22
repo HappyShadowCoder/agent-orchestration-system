@@ -1,4 +1,5 @@
 import json
+import re
 from typing import Literal
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -13,6 +14,7 @@ from app.agents.tools import (
 )
 from app.db.chroma import query_episodic_memory
 from app.db.postgres import PRRun, SessionLocal
+from app.llm import get_worker_llm
 from app.repo_config import (
     RepoConfig,
     filter_diff_by_paths,
@@ -20,6 +22,66 @@ from app.repo_config import (
     parse_repo_config,
 )
 from app.runtime_settings import get_effective_settings as get_settings
+
+_STATIC_RULE_ID_RE = re.compile(r"^(SEC|BUG)-\d{3}$", re.IGNORECASE)
+_DEF_WITH_ANNOTATIONS_RE = re.compile(r"""^\s*(async\s+)?def\s+\w+\(([^)]*)\)\s*->\s*[^:]+:""")
+
+
+def _extract_added_lines(diff_text: str) -> list[tuple[int, str]]:
+    """Return (1-based diff line number, stripped code line) for added lines in a diff."""
+    lines = diff_text.splitlines()
+    has_diff_markers = any(line.startswith("+") and not line.startswith("+++") for line in lines)
+    added: list[tuple[int, str]] = []
+    for idx, raw in enumerate(lines, start=1):
+        if has_diff_markers and (not raw.startswith("+") or raw.startswith("+++")):
+            continue
+        clean = raw[1:] if raw.startswith("+") else raw
+        if clean.strip():
+            added.append((idx, clean.strip()))
+    return added
+
+
+def _match_snippet_to_diff(
+    snippet: str | None, added_lines: list[tuple[int, str]]
+) -> tuple[int, str] | None:
+    """Ground an LLM-cited snippet against actual added diff lines."""
+    if not snippet:
+        return None
+    norm = snippet.strip()
+    if norm.startswith("+") and not norm.startswith("+++"):
+        norm = norm[1:].strip()
+    # Compare single-line core (if LLM returned multiple lines, check the first non-empty line)
+    first_line = next((ln.strip() for ln in norm.splitlines() if ln.strip()), "")
+    if len(first_line) < 4:
+        return None
+    for line_no, text in added_lines:
+        if text == first_line:
+            return line_no, text
+    if len(first_line) >= 10:
+        for line_no, text in added_lines:
+            if first_line in text or (len(text) >= 10 and text in first_line):
+                return line_no, text
+    return None
+
+
+def _is_false_type_annotation_claim(message: str, matched_line: str) -> bool:
+    """Drop hallucinated 'missing type annotations' notes when a def line already has them."""
+    low = message.lower()
+    if "type annotation" not in low and "return annotation" not in low and "type hint" not in low:
+        return False
+    m = _DEF_WITH_ANNOTATIONS_RE.match(matched_line)
+    if not m:
+        return False
+    params = m.group(2).strip()
+    if not params:
+        return True
+    # Check each non-self/cls parameter carries a ':' type annotation
+    parts = [p.strip() for p in params.split(",") if p.strip() and p.strip() != "*"]
+    return all(":" in p or p in {"self", "cls"} for p in parts)
+
+
+def _normalize_msg(text: str) -> str:
+    return re.sub(r"\s+", " ", text.strip().lower())
 
 
 def _load_run_repo_config(thread_id: str) -> RepoConfig:
@@ -32,7 +94,6 @@ def _load_run_repo_config(thread_id: str) -> RepoConfig:
         return RepoConfig()
     finally:
         db.close()
-from app.llm import get_worker_llm
 
 
 class SecurityFindingSchema(BaseModel):
@@ -104,6 +165,7 @@ def security_node(state: AgentState) -> dict:
     except Exception:
         pass
 
+    added_lines = _extract_added_lines(diff_text)
     llm = get_worker_llm().with_structured_output(SecurityAssessment)
     assessment: SecurityAssessment = llm.invoke(
         [
@@ -111,16 +173,17 @@ def security_node(state: AgentState) -> dict:
                 content=(
                     "You are a senior application security engineer reviewing a PR diff.\n"
                     "Static checks already found the items below—do NOT duplicate them.\n"
+                    "Use unique rule IDs like `AI-SEC-01`, `AI-SEC-02` (never reuse `SEC-001`..`SEC-009` or `BUG-001`).\n"
                     "Explicitly check for:\n"
                     "- IDOR / broken object-level authorization (fetching a record by ID without verifying ownership against `current_user`).\n"
-                    "- Missing webhook HMAC signature verification on `/webhooks/*` endpoints.\n"
-                    "- Unsafe deserialization (`yaml.load`, `pickle`), path traversal, SSRF, or logging secrets.\n"
+                    "- Missing webhook HMAC signature verification ONLY on an HTTP/webhook endpoint handler that processes unauthenticated requests without calling a signature verifier function present in the diff (do NOT flag internal parser helpers invoked after `verify_signature()`).\n"
+                    "- Unsafe deserialization (`yaml.load`, `pickle`), path traversal, SSRF (unvalidated remote URL fetches), multi-line SQL injection (`.format()`, `%`, concat), or logging secrets/tokens.\n"
                     "- Timing attacks on token/signature comparisons (`==` instead of `hmac.compare_digest`).\n"
                     "Severity calibration: SQLi, RCE (`yaml.load`/`eval`/`shell=True`), hardcoded secrets, and path traversal are ALWAYS `critical`. "
-                    "IDOR, missing webhook signature verification, and secret logging are `high` or `critical`.\n"
+                    "IDOR, SSRF, missing webhook signature verification, timing attacks, and secret logging are `high` or `critical`.\n"
                     "Anti-false-positive rule: NEVER flag pure display string formatting (like `f\"{code.upper()}: -${amount:.2f}\"`) as code injection.\n"
-                    "Respect any past FALSE POSITIVE corrections listed below. Copy the exact added line verbatim into `snippet` "
-                    "and include `file_path` and a concise `suggested_fix` when a direct replacement line makes sense."
+                    "Evidence rule: EVERY finding MUST copy an exact added line verbatim from the diff into `snippet`—findings without a matching line from the diff are automatically discarded. "
+                    "Include `file_path` and a concise `suggested_fix` when a direct replacement line makes sense."
                 )
             ),
             HumanMessage(
@@ -135,19 +198,33 @@ def security_node(state: AgentState) -> dict:
         ]
     )
 
-    # Deduplicate LLM findings that overlap an existing static finding on the same line/snippet,
-    # enriching the static finding with the LLM's recommendation & suggested_fix.
+    # Deduplicate LLM findings against static findings, drop ungrounded hallucinations,
+    # and assign non-colliding AI-SEC-XX rule IDs when the LLM reuses static scanner IDs.
     merged_findings: list[dict] = [dict(f) for f in static_findings]
+    used_ids = {str(f.get("rule_id", "")).upper() for f in merged_findings}
+    seen_keys = {
+        (_normalize_msg(str(f.get("message", ""))), f.get("line")) for f in merged_findings
+    }
+    ai_seq = 1
     for llm_f in assessment.findings:
         candidate = llm_f.model_dump()
-        cand_snip = (candidate.get("snippet") or "").strip()
+        matched = _match_snippet_to_diff(candidate.get("snippet"), added_lines)
+        if not matched:
+            continue
+        matched_line, matched_text = matched
+        candidate["line"] = matched_line
+        candidate["snippet"] = matched_text[:120]
+
         duplicate = None
-        if cand_snip:
-            for existing in merged_findings:
-                ex_snip = (existing.get("snippet") or "").strip()
-                if ex_snip and (ex_snip == cand_snip or ex_snip in cand_snip or cand_snip in ex_snip):
-                    duplicate = existing
-                    break
+        for existing in merged_findings:
+            ex_snip = (existing.get("snippet") or "").strip()
+            ex_line = existing.get("line")
+            if ex_line == matched_line or (
+                ex_snip and (ex_snip == matched_text or ex_snip in matched_text or matched_text in ex_snip)
+            ):
+                # Merge only if describing the same line/issue; allow distinct bugs on the same line only if rule differs
+                duplicate = existing
+                break
         if duplicate:
             if not duplicate.get("suggested_fix") and candidate.get("suggested_fix"):
                 duplicate["suggested_fix"] = candidate["suggested_fix"]
@@ -155,8 +232,21 @@ def security_node(state: AgentState) -> dict:
                 duplicate["recommendation"] = candidate["recommendation"]
             if not duplicate.get("file_path") and candidate.get("file_path"):
                 duplicate["file_path"] = candidate["file_path"]
-        else:
-            merged_findings.append(candidate)
+            continue
+
+        dedupe_key = (_normalize_msg(candidate.get("message", "")), matched_line)
+        if dedupe_key in seen_keys:
+            continue
+        seen_keys.add(dedupe_key)
+
+        raw_id = str(candidate.get("rule_id") or "").strip().upper()
+        if not raw_id or raw_id in used_ids or _STATIC_RULE_ID_RE.match(raw_id):
+            while f"AI-SEC-{ai_seq:02d}" in used_ids:
+                ai_seq += 1
+            candidate["rule_id"] = f"AI-SEC-{ai_seq:02d}"
+            ai_seq += 1
+        used_ids.add(candidate["rule_id"])
+        merged_findings.append(candidate)
 
     all_findings = merged_findings
     critical_findings = [f for f in all_findings if f.get("severity") == "critical"]
@@ -210,6 +300,7 @@ def performance_style_node(state: AgentState) -> dict:
             f"{len(memory_context['past_lessons'])} past lessons"
         ),
     )
+    added_lines = _extract_added_lines(diff_text)
     llm = get_worker_llm().with_structured_output(StyleReview)
     review: StyleReview = llm.invoke(
         [
@@ -217,13 +308,16 @@ def performance_style_node(state: AgentState) -> dict:
                 content=(
                     "You are a staff software engineer reviewing a PR diff for performance, correctness, and style "
                     "against the repository guidelines provided.\n"
+                    "Do NOT blindly echo Repo Guidelines—report an issue ONLY when a specific added line in the diff actually violates it.\n"
                     "Explicitly check for:\n"
-                    "- N+1 database queries inside `for` loops (e.g., `db.query(...)` inside a loop over orders/users).\n"
+                    "- Inverted comparisons or comment-vs-code logic bugs (e.g., comment says 'keep entries not expired yet' while code checks `expires_at < current`).\n"
+                    "- N+1 database queries ONLY when a query call actually sits inside a `for`/`while` loop in this diff.\n"
                     "- Blocking synchronous I/O (`requests.get`, `time.sleep`, `open()`) ONLY inside `async def` functions (do NOT flag normal sync `def` functions).\n"
                     "- Missing bounds validation on numeric inputs (e.g., discounts/percentages allowing negative or >100 values).\n"
-                    "- Broad `except Exception:` blocks that silently swallow errors.\n"
-                    "- Missing type annotations ONLY after carefully checking whether parameter types and `-> ReturnType` are actually absent (do NOT claim a function lacks a return annotation if `->` is already present).\n"
-                    "Copy the exact added line verbatim into `snippet` and include `file_path` and a concise `suggested_fix` when applicable."
+                    "- Broad `except Exception:` blocks that silently swallow errors or return fake success responses.\n"
+                    "- Missing type annotations ONLY when parameter types or `-> ReturnType` are genuinely absent on that `def` line.\n"
+                    "Evidence rule: EVERY finding MUST copy an exact added line verbatim from the diff into `snippet`—findings without a matching line from the diff are automatically discarded. "
+                    "Include `file_path` and a concise `suggested_fix` when applicable. Do not emit duplicate findings."
                 )
             ),
             HumanMessage(
@@ -239,7 +333,28 @@ def performance_style_node(state: AgentState) -> dict:
         ]
     )
 
-    findings = [f.model_dump() for f in review.findings]
+    findings: list[dict] = []
+    seen_style_keys: set[tuple[str, int, str]] = set()
+    for raw_f in review.findings:
+        item = raw_f.model_dump()
+        matched = _match_snippet_to_diff(item.get("snippet"), added_lines)
+        if not matched:
+            continue
+        matched_line, matched_text = matched
+        if _is_false_type_annotation_claim(item.get("message", ""), matched_text):
+            continue
+        dedupe_key = (
+            str(item.get("category", "")),
+            matched_line,
+            _normalize_msg(item.get("message", ""))[:60],
+        )
+        if dedupe_key in seen_style_keys:
+            continue
+        seen_style_keys.add(dedupe_key)
+        item["line"] = matched_line
+        item["snippet"] = matched_text[:120]
+        findings.append(item)
+
     # In "chill" profile (like CodeRabbit's chill mode), suppress low-severity style nitpicks
     if repo_cfg.profile == "chill":
         findings = [f for f in findings if f.get("severity") != "low"]

@@ -43,3 +43,17 @@ def test_pytest_runner_recursion_guard(monkeypatch):
     assert result["status"] == "skipped"
     assert result["exit_code"] == 0
     assert os.environ["AOS_TEST_RUNNER_ACTIVE"] == "1"
+
+
+def test_scan_detects_multiline_sqli_and_timing_attack():
+    diff = (
+        "+ is_valid = provided_sig == expected\n"
+        "+ query = (\n"
+        "+     \"SELECT cache_key, payload \"\n"
+        "+     \"FROM query_cache WHERE scope = '{}'\"\n"
+        "+ ).format(scope)\n"
+    )
+    findings = scan_diff_for_secrets_and_vulns.invoke({"diff_text": diff})
+    rule_ids = {f["rule_id"] for f in findings}
+    assert "SEC-003" in rule_ids
+    assert "SEC-009" in rule_ids

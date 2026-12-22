@@ -873,6 +873,7 @@ export function TriageConsole({
                                 <StatusBadge value={f.severity} />
                                 <span className="text-[11px] font-mono uppercase text-[#A1A1AA]">
                                   {f.category}
+                                  {f.line ? ` · line ${f.line}` : ""}
                                 </span>
                                 {dismissed && (
                                   <span className="rounded-full bg-white/[0.08] px-2 py-0.5 text-[10px] font-mono text-[#A1A1AA]">
@@ -923,8 +924,13 @@ export function TriageConsole({
                             >
                               {f.message}
                             </p>
+                            {f.snippet && (
+                              <pre className="mt-2 rounded bg-[#070709] border border-white/[0.06] px-2.5 py-1.5 text-[11px] font-mono text-[#D4D4D8] overflow-x-auto">
+                                {f.snippet}
+                              </pre>
+                            )}
                             {f.suggestion && !dismissed && (
-                              <p className="mt-1 text-xs text-[#8A8A94]">
+                              <p className="mt-1.5 text-xs text-[#8A8A94]">
                                 Suggestion: {f.suggestion}
                               </p>
                             )}

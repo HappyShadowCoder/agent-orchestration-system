@@ -245,28 +245,15 @@ export function ReviewOverview({ detail, generating, onGenerate }: ReviewOvervie
           <button
             type="button"
             onClick={handleCopy}
-            className="btn-ghost inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] text-[#D4D4D8]"
-            title="Copy walkthrough"
+            className="btn-ghost inline-flex items-center justify-center p-1.5 text-[#D4D4D8]"
+            title={copied ? "Copied" : "Copy walkthrough"}
+            aria-label={copied ? "Copied" : "Copy walkthrough"}
           >
             {copied ? (
-              <>
-                <Check weight="bold" className="w-3 h-3 text-[#FB923C]" />
-                Copied
-              </>
+              <Check weight="bold" className="w-3.5 h-3.5 text-[#FB923C]" />
             ) : (
-              <>
-                <ClipboardText weight="regular" className="w-3 h-3" />
-                Copy
-              </>
+              <ClipboardText weight="regular" className="w-3.5 h-3.5" />
             )}
-          </button>
-          <button
-            type="button"
-            onClick={() => setWalkthroughOpen((p) => !p)}
-            aria-expanded={walkthroughOpen}
-            className="btn-ghost px-2.5 py-1 text-[11px] text-[#8B8B95] hover:text-[#F5F5F4]"
-          >
-            {walkthroughOpen ? "Collapse" : "Expand"}
           </button>
         </div>
       </div>
