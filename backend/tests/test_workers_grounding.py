@@ -167,3 +167,25 @@ def test_api_key_middleware_blocks_unauthenticated_when_configured(monkeypatch):
         # Valid Bearer or X-API-Key succeeds
         assert client.get("/sample-prs", headers={"Authorization": "Bearer super-secret-test-key"}).status_code == 200
         assert client.get("/sample-prs", headers={"X-API-Key": "super-secret-test-key"}).status_code == 200
+
+
+def test_partial_review_cannot_be_marked_looks_good():
+    from app.agents.supervisor import ReviewOverviewSchema, generate_review_overview
+
+    big_diff = "".join(f"diff --git a/f{i}.py b/f{i}.py\n" + ("+ x = 1\n" * 600) for i in range(12))
+    fake_overview = ReviewOverviewSchema(
+        verdict="looks_good",
+        review_effort=2,
+        merge_risk="minimal",
+        what_changed="Added files.",
+        headline="Looks clean.",
+        key_risks=[],
+        next_step="Merge.",
+    )
+    with patch("app.agents.supervisor.get_worker_llm", return_value=_mock_llm(fake_overview)):
+        data = generate_review_overview("Huge PR", big_diff, [], [])
+
+    assert data["verdict"] != "looks_good"
+    assert data["verdict"] == "suggestions"
+    assert data["merge_risk"] != "minimal"
+    assert any("partial review" in r.lower() for r in data["key_risks"])

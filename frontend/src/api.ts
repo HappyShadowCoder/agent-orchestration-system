@@ -180,9 +180,14 @@ export function subscribeRunEvents(
 ): () => void {
   // Use fetch + ReadableStream instead of EventSource so Authorization headers
   // work when AOS_API_KEY is enabled (never exposing API keys in URL query strings).
+  // Reconnects automatically if a non-terminal stream closes cleanly.
   const controller = new AbortController();
+  const terminalTypes = new Set(["completed", "failed", "interrupted"]);
+  let reconnectTimer: number | null = null;
+  let sawTerminal = false;
 
-  (async () => {
+  const connect = async () => {
+    if (controller.signal.aborted || sawTerminal) return;
     try {
       const res = await fetch(`${API_BASE}/runs/${encodeURIComponent(threadId)}/stream`, {
         headers: authHeaders({ Accept: "text/event-stream" }),
@@ -213,7 +218,11 @@ export function subscribeRunEvents(
               const raw = line.slice(5).trim();
               if (!raw) continue;
               try {
-                onEvent(JSON.parse(raw) as RunEvent);
+                const parsed = JSON.parse(raw) as RunEvent;
+                if (parsed.type && terminalTypes.has(parsed.type)) {
+                  sawTerminal = true;
+                }
+                onEvent(parsed);
               } catch {
                 // Ignore malformed SSE frames
               }
@@ -221,12 +230,23 @@ export function subscribeRunEvents(
           }
         }
       }
+
+      if (!controller.signal.aborted && !sawTerminal) {
+        reconnectTimer = window.setTimeout(connect, 2000);
+      }
     } catch {
       if (!controller.signal.aborted) {
         onError?.();
       }
     }
-  })();
+  };
 
-  return () => controller.abort();
+  void connect();
+
+  return () => {
+    controller.abort();
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+    }
+  };
 }

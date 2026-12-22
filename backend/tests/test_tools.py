@@ -102,14 +102,40 @@ def test_scanner_reviewer_probes_path_traversal_comments_and_token_type():
     )
     assert const_dir == []
 
-    # 8. Must NOT flag docstrings mentioning eval()
+    # 8. Must NOT flag real function/module docstrings mentioning eval()
     docstring = scan_diff_for_secrets_and_vulns.invoke(
         {
             "diff_text": (
-                '+ """Helper docs.\n'
-                '+ Never use eval() here.\n'
-                '+ """\n'
+                "+ def helper(x: int) -> int:\n"
+                '+     """Helper docs.\n'
+                "+     Never use eval() here.\n"
+                '+     """\n'
+                "+     return x\n"
             )
         }
     )
     assert docstring == []
+
+    # 9. Must STILL flag triple-quoted SQLi using .format() (regression test)
+    triple_format_sqli = scan_diff_for_secrets_and_vulns.invoke(
+        {
+            "diff_text": (
+                '+ q = """\n'
+                "+ SELECT * FROM users WHERE id = {}\n"
+                '+ """.format(uid)\n'
+            )
+        }
+    )
+    assert any(f["rule_id"] == "SEC-003" and f["severity"] == "critical" for f in triple_format_sqli)
+
+    # 10. Must flag multi-line triple-quoted f-string SQLi inside execute()
+    triple_fstring_sqli = scan_diff_for_secrets_and_vulns.invoke(
+        {
+            "diff_text": (
+                '+ cursor.execute(f"""\n'
+                "+ SELECT * FROM users WHERE id = {uid}\n"
+                '+ """)\n'
+            )
+        }
+    )
+    assert any(f["rule_id"] == "SEC-003" and f["severity"] == "critical" for f in triple_fstring_sqli)

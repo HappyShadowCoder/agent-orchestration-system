@@ -14,7 +14,7 @@
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/pytest-35_passing-22C55E?style=flat-square" alt="35 tests passing" />
+    <img src="https://img.shields.io/badge/pytest-36_passing-22C55E?style=flat-square" alt="36 tests passing" />
     <img src="https://img.shields.io/badge/architecture-Parallel_Fan--Out-F97316?style=flat-square" alt="Parallel Fan-Out" />
     <img src="https://img.shields.io/badge/tokens_at_rest-Fernet_Encrypted-F59E0B?style=flat-square" alt="Fernet encrypted" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-52525B?style=flat-square" alt="MIT License" /></a>
@@ -202,7 +202,7 @@ agent-orchestration-system/
 │   │   ├── agents/               # State, parallel fan-out graph, coordinator, chunked grounded workers
 │   │   └── worker/               # Celery app, tasks, Redis Pub/Sub & replay list
 │   ├── evals/                    # Static sanity suite + held-out single-LLM vs multi-agent harness
-│   └── tests/                    # 35 unit & integration tests (DB tests require Postgres)
+│   └── tests/                    # 36 unit & integration tests (DB tests require Postgres)
 └── frontend/
     └── src/                      # React 19 + Vite + Tailwind v4 dark/orange dashboard
 ```

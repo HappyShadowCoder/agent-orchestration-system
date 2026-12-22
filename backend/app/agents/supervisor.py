@@ -122,6 +122,26 @@ def generate_review_overview(
         # Strip accidental markdown fences if the LLM included them
         raw_seq = raw_seq.removeprefix("```mermaid").removeprefix("```").removesuffix("```").strip()
         data["sequence_diagram"] = raw_seq if raw_seq.startswith("sequenceDiagram") else None
+
+    # Enforce in code (not just prompt): a partially reviewed PR can NEVER be greenlit as looks_good
+    from app.agents.workers import _chunk_diff_by_file
+
+    _, worker_omitted = _chunk_diff_by_file(diff_text)
+    overview_omitted = max(0, len(diff_text) - max_overview_chars)
+    total_omitted = max(worker_omitted, overview_omitted)
+    if total_omitted > 0:
+        if data.get("verdict") == "looks_good":
+            data["verdict"] = "suggestions"
+        if data.get("merge_risk") == "minimal":
+            data["merge_risk"] = "low"
+        risks = list(data.get("key_risks") or [])
+        partial_note = (
+            f"Partial review: ~{total_omitted:,} diff chars exceeded automated review limits; "
+            "review remaining files manually before merging."
+        )
+        if not any("partial review" in r.lower() for r in risks):
+            risks.append(partial_note)
+        data["key_risks"] = risks[:5]
     return data
 
 
