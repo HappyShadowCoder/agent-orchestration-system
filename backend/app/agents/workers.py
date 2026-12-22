@@ -37,59 +37,76 @@ _MAX_CHUNKS = 8
 
 def _chunk_diff_by_file(
     diff_text: str, max_chars: int = _MAX_CHUNK_CHARS, max_chunks: int = _MAX_CHUNKS
-) -> list[str]:
-    """Split large diffs along `diff --git` file boundaries so files aren't silently truncated."""
+) -> tuple[list[str], int]:
+    """Split large diffs along `diff --git` boundaries.
+
+    Returns `(chunks, omitted_chars)` so callers always report when diff content
+    exceeded `max_chunks` instead of silently dropping it.
+    """
     if not diff_text.strip():
-        return []
+        return [], 0
     if len(diff_text) <= max_chars:
-        return [diff_text]
+        return [diff_text], 0
 
     sections = [s for s in _DIFF_FILE_SPLIT_RE.split(diff_text) if s.strip()]
     if len(sections) <= 1:
-        # Single huge file or non-git snippet: split on line boundaries
         chunks: list[str] = []
         buf: list[str] = []
         buf_len = 0
+        omitted = 0
         for line in diff_text.splitlines(keepends=True):
             if buf and buf_len + len(line) > max_chars:
                 chunks.append("".join(buf))
                 buf = []
                 buf_len = 0
-                if len(chunks) >= max_chunks:
-                    break
+            if len(chunks) >= max_chunks:
+                omitted += len(line)
+                continue
             buf.append(line)
             buf_len += len(line)
         if buf and len(chunks) < max_chunks:
             chunks.append("".join(buf))
-        return chunks
+        elif buf:
+            omitted += buf_len
+        return chunks, omitted
 
     chunks = []
     current: list[str] = []
     current_len = 0
+    omitted = 0
     for sec in sections:
+        if len(chunks) >= max_chunks:
+            omitted += len(sec)
+            continue
         if len(sec) > max_chars:
             if current:
                 chunks.append("".join(current))
                 current = []
                 current_len = 0
-                if len(chunks) >= max_chunks:
-                    break
-            # Oversized single file: split on line boundaries
-            chunks.extend(_chunk_diff_by_file(sec, max_chars=max_chars, max_chunks=max_chunks - len(chunks)))
             if len(chunks) >= max_chunks:
-                break
+                omitted += len(sec)
+                continue
+            sub_chunks, sub_omitted = _chunk_diff_by_file(
+                sec, max_chars=max_chars, max_chunks=max_chunks - len(chunks)
+            )
+            chunks.extend(sub_chunks)
+            omitted += sub_omitted
             continue
         if current and current_len + len(sec) > max_chars:
             chunks.append("".join(current))
             current = []
             current_len = 0
             if len(chunks) >= max_chunks:
-                break
+                omitted += len(sec)
+                continue
         current.append(sec)
         current_len += len(sec)
-    if current and len(chunks) < max_chunks:
-        chunks.append("".join(current))
-    return chunks
+    if current:
+        if len(chunks) < max_chunks:
+            chunks.append("".join(current))
+        else:
+            omitted += current_len
+    return chunks, omitted
 
 
 def _extract_added_lines(diff_text: str) -> list[tuple[int, str]]:
@@ -227,13 +244,16 @@ def security_node(state: AgentState) -> dict:
     diff_text, _skipped = filter_diff_by_paths(state["diff_text"], repo_cfg.path_filters)
     path_notes = matching_path_instructions(diff_text, repo_cfg)
     static_findings = scan_diff_for_secrets_and_vulns.invoke({"diff_text": diff_text})
-    chunks = _chunk_diff_by_file(diff_text)
+    chunks, omitted_chars = _chunk_diff_by_file(diff_text)
 
     log_tool_call(
         thread_id=thread_id,
         agent_name="security_agent",
         tool_name="scan_diff_for_secrets_and_vulns",
-        input_summary=f"PR: {state['pr_title']} ({len(diff_text)} chars, {len(chunks)} chunk(s))",
+        input_summary=(
+            f"PR: {state['pr_title']} ({len(diff_text)} chars, {len(chunks)} chunk(s)"
+            + (f", {omitted_chars} chars omitted)" if omitted_chars else ")")
+        ),
         output_summary=f"Found {len(static_findings)} static issue(s)",
     )
     past_lessons: list[dict] = []
@@ -332,6 +352,11 @@ def security_node(state: AgentState) -> dict:
 
     critical_findings = [f for f in merged_findings if f.get("severity") == "critical"]
     combined_summary = " ".join(summaries[:2]) if summaries else "Security review complete."
+    if omitted_chars:
+        combined_summary += (
+            f" Note: ~{omitted_chars} chars exceeded the {_MAX_CHUNKS}-chunk LLM review cap "
+            "and were NOT reviewed by the LLM (static scan still covered the full diff)."
+        )
 
     updates: dict = {
         "security_findings": merged_findings,
@@ -365,7 +390,7 @@ def performance_style_node(state: AgentState) -> dict:
     repo_cfg = _load_run_repo_config(thread_id)
     diff_text, _skipped = filter_diff_by_paths(state["diff_text"], repo_cfg.path_filters)
     path_notes = matching_path_instructions(diff_text, repo_cfg)
-    chunks = _chunk_diff_by_file(diff_text)
+    chunks, omitted_chars = _chunk_diff_by_file(diff_text)
 
     memory_context = lookup_coding_guidelines.invoke(
         {"diff_summary": f"{state['pr_title']}\n{diff_text[:1000]}"}
@@ -374,7 +399,10 @@ def performance_style_node(state: AgentState) -> dict:
         thread_id=thread_id,
         agent_name="performance_style_agent",
         tool_name="lookup_coding_guidelines",
-        input_summary=f"{state['pr_title']} ({len(chunks)} chunk(s))",
+        input_summary=(
+            f"{state['pr_title']} ({len(chunks)} chunk(s)"
+            + (f", {omitted_chars} chars omitted)" if omitted_chars else ")")
+        ),
         output_summary=(
             f"Retrieved {len(memory_context['guidelines'])} guidelines, "
             f"{len(memory_context['past_lessons'])} past lessons"
@@ -446,6 +474,11 @@ def performance_style_node(state: AgentState) -> dict:
         findings = [f for f in findings if f.get("severity") != "low"]
 
     combined_summary = " ".join(summaries[:2]) if summaries else "Style and performance review complete."
+    if omitted_chars:
+        combined_summary += (
+            f" Note: ~{omitted_chars} chars exceeded the {_MAX_CHUNKS}-chunk LLM review cap "
+            "and were NOT reviewed."
+        )
     return {
         "style_findings": findings,
         "messages": [

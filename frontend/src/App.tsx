@@ -7,7 +7,7 @@ import {
   Trash,
 } from "@phosphor-icons/react";
 import { useCallback, useEffect, useState } from "react";
-import { api } from "./api";
+import { api, setStoredApiKey } from "./api";
 import { EscalationsInbox } from "./components/EscalationsInbox";
 import { MemoryExplorer } from "./components/MemoryExplorer";
 import { SettingsModal } from "./components/SettingsModal";
@@ -41,6 +41,8 @@ export function App() {
   const [escalations, setEscalations] = useState<Escalation[]>([]);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [apiKeyInput, setApiKeyInput] = useState("");
 
   const refreshData = useCallback(async () => {
     try {
@@ -58,11 +60,25 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    const onUnauthorized = () => setAuthRequired(true);
+    window.addEventListener("aos:unauthorized", onUnauthorized);
     refreshData();
     api.getSamplePRs().then(setSamples).catch(() => {});
     const id = window.setInterval(refreshData, 5000);
-    return () => window.clearInterval(id);
+    return () => {
+      window.removeEventListener("aos:unauthorized", onUnauthorized);
+      window.clearInterval(id);
+    };
   }, [refreshData]);
+
+  function handleUnlock(e: React.FormEvent) {
+    e.preventDefault();
+    setStoredApiKey(apiKeyInput);
+    setAuthRequired(false);
+    setApiKeyInput("");
+    refreshData();
+    api.getSamplePRs().then(setSamples).catch(() => {});
+  }
 
   const pendingCount = escalations.filter((e) => e.status === "pending").length;
 
@@ -281,6 +297,32 @@ export function App() {
         onClose={() => setSettingsOpen(false)}
         onSaved={refreshData}
       />
+
+      {authRequired && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleUnlock}
+            className="w-full max-w-sm rounded-md border border-[#26262C] bg-[#141417] p-5 space-y-3"
+          >
+            <h2 className="text-sm font-semibold text-[#F5F5F4]">API Key Required</h2>
+            <p className="text-xs text-[#8B8B95]">
+              This server has <code className="font-mono text-[#FDBA74]">AOS_API_KEY</code> enabled.
+              Enter your key to unlock API requests and live streaming (stored in sessionStorage only).
+            </p>
+            <input
+              type="password"
+              value={apiKeyInput}
+              onChange={(e) => setApiKeyInput(e.target.value)}
+              placeholder="Enter AOS_API_KEY"
+              className="input-flat w-full px-3 py-2 text-xs font-mono"
+              autoFocus
+            />
+            <button type="submit" className="btn-primary w-full py-2 text-xs">
+              Unlock Dashboard
+            </button>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

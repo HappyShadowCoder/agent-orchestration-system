@@ -138,22 +138,51 @@ def _check_timing_attack(line_no: int, code_line: str) -> dict[str, Any] | None:
 _OS_PATH_JOIN_RE = re.compile(r"""\bos\.path\.join\s*\(([^)]+)\)""")
 
 
+_ALL_CAPS_CONST_RE = re.compile(r"""^[A-Z][A-Z0-9_]*$""")
+_DYNAMIC_PATH_ARG_RE = re.compile(
+    r"""^([a-zA-Z_][\w\.]*(\[[^\]]+\]|\([^)]*\))*|f["'].*["'])$"""
+)
+
+
 def _check_path_traversal(line_no: int, code_line: str) -> dict[str, Any] | None:
-    """Flag os.path.join(base, dynamic_arg) regardless of variable name, ignoring constant literals."""
+    """Flag os.path.join(base, dynamic_arg) including subscripts like request.args["f"].
+
+    Skips constant string literals and ALL_CAPS constants (e.g., STATIC_DIR).
+    """
     if "commonpath" in code_line or "relative_to" in code_line:
         return None
     for match in _OS_PATH_JOIN_RE.finditer(code_line):
-        args = [a.strip() for a in match.group(1).split(",") if a.strip()]
+        # Split on top-level commas only so call args like request.args.get("f", "") stay intact
+        raw_args = match.group(1)
+        args: list[str] = []
+        depth = 0
+        in_q: str | None = None
+        buf: list[str] = []
+        for ch in raw_args:
+            if ch in {"'", '"'}:
+                in_q = None if in_q == ch else (ch if in_q is None else in_q)
+            elif in_q is None:
+                if ch in "([":
+                    depth += 1
+                elif ch in ")]":
+                    depth = max(0, depth - 1)
+                elif ch == "," and depth == 0:
+                    args.append("".join(buf).strip())
+                    buf = []
+                    continue
+            buf.append(ch)
+        if buf:
+            args.append("".join(buf).strip())
         if len(args) < 2:
             continue
-        # Inspect every component after the base path; skip pure string literals and __file__/dirname constants
         for arg in args[1:]:
+            if not arg:
+                continue
             if (arg.startswith('"') and arg.endswith('"')) or (arg.startswith("'") and arg.endswith("'")):
                 continue
-            if arg in {"__file__", "os.pardir", ".."}:
+            if arg in {"__file__", "os.pardir", ".."} or _ALL_CAPS_CONST_RE.match(arg):
                 continue
-            # Flag dynamic variable/attribute/call expressions passed as path segments
-            if re.match(r"""^[a-zA-Z_][\w\.\[\]]*(\(.*\))?$""", arg) or arg.startswith("f\"") or arg.startswith("f'"):
+            if _DYNAMIC_PATH_ARG_RE.match(arg):
                 return {
                     "rule_id": "SEC-008",
                     "severity": "critical",
@@ -167,11 +196,83 @@ def _check_path_traversal(line_no: int, code_line: str) -> dict[str, Any] | None
     return None
 
 
+def _find_docstring_lines(added_lines: list[tuple[int, str]]) -> set[int]:
+    """Return original diff line numbers belonging to TRUE Python docstrings only.
+
+    Uses `ast` so triple-quoted assignments (`q = \"\"\"...\"\"\"`) and calls
+    (`execute(f\"\"\"...\"\"\")`) are NEVER skipped. Falls back conservatively on
+    unparseable partial diffs by only skipping standalone triple-quoted blocks
+    immediately after a `def`/`class` header or at the start of a file.
+    """
+    if not added_lines:
+        return set()
+    code = "\n".join(text for _, text in added_lines)
+    doc_lines: set[int] = set()
+    try:
+        tree = ast.parse(code)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                if not node.body:
+                    continue
+                first = node.body[0]
+                if (
+                    isinstance(first, ast.Expr)
+                    and isinstance(first.value, ast.Constant)
+                    and isinstance(first.value.value, str)
+                ):
+                    start = first.lineno - 1
+                    end = (first.end_lineno or first.lineno) - 1
+                    for i in range(max(0, start), min(len(added_lines), end + 1)):
+                        doc_lines.add(added_lines[i][0])
+        return doc_lines
+    except SyntaxError:
+        pass
+
+    # Conservative fallback for partial/mixed diffs: skip only standalone triple-quoted
+    # blocks that immediately follow a `def`/`class` header line (ending in ':') and do
+    # NOT trail with `.format(`, `%`, or `)` (which indicate executable SQL/code strings).
+    i = 0
+    while i < len(added_lines):
+        line_no, raw = added_lines[i]
+        stripped = raw.strip()
+        prev_is_header = (
+            i == 0
+            or added_lines[i - 1][1].strip().endswith(":")
+            and re.match(r"^(async\s+)?(def|class)\s+", added_lines[i - 1][1].strip()) is not None
+        )
+        if prev_is_header and stripped.startswith(('"""', "'''")):
+            delim = stripped[:3]
+            if stripped.count(delim) >= 2 and stripped.endswith(delim):
+                doc_lines.add(line_no)
+                i += 1
+                continue
+            if stripped.count(delim) == 1:
+                block = [line_no]
+                j = i + 1
+                closed = False
+                while j < len(added_lines):
+                    b_no, b_raw = added_lines[j]
+                    b_strip = b_raw.strip()
+                    block.append(b_no)
+                    if delim in b_strip:
+                        closed = b_strip.endswith(delim)
+                        break
+                    j += 1
+                if closed:
+                    doc_lines.update(block)
+                    i = j + 1
+                    continue
+        i += 1
+    return doc_lines
+
+
 def _scan_multiline_sqli(added_lines: list[tuple[int, str]], existing_lines: set[int]) -> list[dict[str, Any]]:
-    """Catch SQL queries constructed across multiple lines with .format(), %, or string concat."""
+    """Catch SQL queries constructed across multiple lines with .format(), %, concat, or f-strings."""
     findings: list[dict[str, Any]] = []
     sql_keyword_re = re.compile(r"""\b(SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b""", re.IGNORECASE)
     unsafe_tail_re = re.compile(r"""(\.format\s*\(|["']\s*%\s*[^=\s]|["']\s*\+\s*[a-zA-Z_])""")
+    fstring_start_re = re.compile(r"""\bf(""" + '"""' + r"""|'''|"|')""")
+    interp_brace_re = re.compile(r"""\{[a-zA-Z_][^\}]*\}""")
     n = len(added_lines)
     for i in range(n):
         line_no, text = added_lines[i]
@@ -179,10 +280,13 @@ def _scan_multiline_sqli(added_lines: list[tuple[int, str]], existing_lines: set
             continue
         window = added_lines[i : min(i + 6, n)]
         joined = " ".join(t.strip() for _, t in window)
-        if unsafe_tail_re.search(joined):
+        # Also look back up to 2 lines for an opening `f"""` / `f'''` / `.execute(f"""`
+        lookback = " ".join(t.strip() for _, t in added_lines[max(0, i - 2) : i + 1])
+        is_fstring_sqli = bool(fstring_start_re.search(lookback) and interp_brace_re.search(joined))
+        if unsafe_tail_re.search(joined) or is_fstring_sqli:
             report_line, report_snip = line_no, text.strip()[:120]
             for w_line, w_text in window:
-                if unsafe_tail_re.search(w_text):
+                if unsafe_tail_re.search(w_text) or (is_fstring_sqli and interp_brace_re.search(w_text)):
                     report_line, report_snip = w_line, w_text.strip()[:120]
                     break
             if report_line not in existing_lines and line_no not in existing_lines:
@@ -283,11 +387,21 @@ def scan_diff_for_secrets_and_vulns(diff_text: str) -> list[dict[str, Any]]:
     lines = diff_text.splitlines()
     has_diff_markers = any(line.startswith("+") and not line.startswith("+++") for line in lines)
 
+    # First collect all non-comment raw added lines, then identify TRUE Python docstring
+    # lines via AST so assignments like `q = """SELECT ..."""` are NEVER skipped.
+    candidate_lines: list[tuple[int, str]] = []
     for idx, line in enumerate(lines, start=1):
         if has_diff_markers and (not line.startswith("+") or line.startswith("+++")):
             continue
         raw_line = line[1:] if line.startswith("+") else line
         if _is_comment_line(raw_line):
+            continue
+        candidate_lines.append((idx, raw_line))
+
+    doc_line_nos = _find_docstring_lines(candidate_lines)
+
+    for idx, raw_line in candidate_lines:
+        if idx in doc_line_nos:
             continue
         code_line = _strip_python_comment(raw_line)
         if not code_line.strip():

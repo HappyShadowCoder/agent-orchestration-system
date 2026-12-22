@@ -15,12 +15,44 @@ import type {
 } from "./types";
 
 const API_BASE = "/api";
+const API_KEY_STORAGE = "aos_api_key";
+
+export function getStoredApiKey(): string {
+  try {
+    return window.sessionStorage.getItem(API_KEY_STORAGE) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function setStoredApiKey(key: string): void {
+  try {
+    if (key.trim()) {
+      window.sessionStorage.setItem(API_KEY_STORAGE, key.trim());
+    } else {
+      window.sessionStorage.removeItem(API_KEY_STORAGE);
+    }
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+}
+
+function authHeaders(extra?: HeadersInit): HeadersInit {
+  const token = getStoredApiKey();
+  return {
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(extra ?? {}),
+  };
+}
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
-    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
     ...init,
+    headers: authHeaders({ "Content-Type": "application/json", ...(init?.headers ?? {}) }),
   });
+  if (res.status === 401) {
+    window.dispatchEvent(new CustomEvent("aos:unauthorized"));
+  }
   if (!res.ok) {
     const detail = await res.text();
     throw new Error(detail || `HTTP ${res.status}`);
@@ -146,17 +178,75 @@ export function subscribeRunEvents(
   onEvent: (event: RunEvent) => void,
   onError?: () => void
 ): () => void {
-  const source = new EventSource(`${API_BASE}/runs/${threadId}/stream`);
-  source.onmessage = (evt) => {
+  // Use fetch + ReadableStream instead of EventSource so Authorization headers
+  // work when AOS_API_KEY is enabled (never exposing API keys in URL query strings).
+  // Reconnects automatically if a non-terminal stream closes cleanly.
+  const controller = new AbortController();
+  const terminalTypes = new Set(["completed", "failed", "interrupted"]);
+  let reconnectTimer: number | null = null;
+  let sawTerminal = false;
+
+  const connect = async () => {
+    if (controller.signal.aborted || sawTerminal) return;
     try {
-      const parsed = JSON.parse(evt.data) as RunEvent;
-      onEvent(parsed);
+      const res = await fetch(`${API_BASE}/runs/${encodeURIComponent(threadId)}/stream`, {
+        headers: authHeaders({ Accept: "text/event-stream" }),
+        signal: controller.signal,
+      });
+      if (res.status === 401) {
+        window.dispatchEvent(new CustomEvent("aos:unauthorized"));
+        onError?.();
+        return;
+      }
+      if (!res.ok || !res.body) {
+        onError?.();
+        return;
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (!controller.signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split("\n\n");
+        buffer = frames.pop() ?? "";
+        for (const frame of frames) {
+          for (const line of frame.split("\n")) {
+            if (line.startsWith("data:")) {
+              const raw = line.slice(5).trim();
+              if (!raw) continue;
+              try {
+                const parsed = JSON.parse(raw) as RunEvent;
+                if (parsed.type && terminalTypes.has(parsed.type)) {
+                  sawTerminal = true;
+                }
+                onEvent(parsed);
+              } catch {
+                // Ignore malformed SSE frames
+              }
+            }
+          }
+        }
+      }
+
+      if (!controller.signal.aborted && !sawTerminal) {
+        reconnectTimer = window.setTimeout(connect, 2000);
+      }
     } catch {
-      // Ignore malformed frames
+      if (!controller.signal.aborted) {
+        onError?.();
+      }
     }
   };
-  source.onerror = () => {
-    onError?.();
+
+  void connect();
+
+  return () => {
+    controller.abort();
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+    }
   };
-  return () => source.close();
 }

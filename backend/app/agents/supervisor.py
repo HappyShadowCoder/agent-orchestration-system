@@ -87,6 +87,13 @@ def generate_review_overview(
         if include_sequence_diagram
         else "Set `sequence_diagram` to null."
     )
+    max_overview_chars = 16000
+    diff_excerpt = diff_text[:max_overview_chars]
+    trunc_note = (
+        f"\n[Note: PR diff truncated to first {max_overview_chars:,} of {len(diff_text):,} chars.]"
+        if len(diff_text) > max_overview_chars
+        else ""
+    )
     overview: ReviewOverviewSchema = llm.invoke(
         [
             SystemMessage(
@@ -95,6 +102,7 @@ def generate_review_overview(
                     "Avoid internal jargon (never mention rule IDs like SEC-003, LangGraph, Celery, "
                     "ChromaDB, or interrupt()). Read the actual diff carefully so `what_changed` and "
                     "`file_summaries` accurately describe every changed file—even if there are no findings. "
+                    "If a truncation note is present, mention it briefly instead of pretending you saw the whole diff. "
                     "Rate `review_effort` (1-5) and `merge_risk` (minimal/low/medium/high/critical) honestly. "
                     f"{seq_instruction} "
                     "Keep every field short, specific, and genuinely useful for deciding whether to merge."
@@ -103,7 +111,7 @@ def generate_review_overview(
             HumanMessage(
                 content=(
                     f"Findings & Context:\n{json.dumps(payload, default=str)}\n\n"
-                    f"PR Diff:\n{diff_text[:6000]}"
+                    f"PR Diff:\n{diff_excerpt}{trunc_note}"
                 )
             ),
         ]
@@ -114,6 +122,37 @@ def generate_review_overview(
         # Strip accidental markdown fences if the LLM included them
         raw_seq = raw_seq.removeprefix("```mermaid").removeprefix("```").removesuffix("```").strip()
         data["sequence_diagram"] = raw_seq if raw_seq.startswith("sequenceDiagram") else None
+
+    # Enforce in code (not just prompt): failing tests or partial review cannot look green
+    test_status = (test_results or {}).get("status")
+    if test_status == "failed":
+        if data.get("verdict") in {"looks_good", "suggestions"}:
+            data["verdict"] = "action_required"
+        if data.get("merge_risk") in {"minimal", "low", "medium"}:
+            data["merge_risk"] = "high"
+        risks = list(data.get("key_risks") or [])
+        if not any("test" in r.lower() and "fail" in r.lower() for r in risks):
+            risks.insert(0, "Target repository test suite failed.")
+        data["key_risks"] = risks[:5]
+
+    from app.agents.workers import _chunk_diff_by_file
+
+    _, worker_omitted = _chunk_diff_by_file(diff_text)
+    overview_omitted = max(0, len(diff_text) - max_overview_chars)
+    total_omitted = max(worker_omitted, overview_omitted)
+    if total_omitted > 0:
+        if data.get("verdict") == "looks_good":
+            data["verdict"] = "suggestions"
+        if data.get("merge_risk") == "minimal":
+            data["merge_risk"] = "low"
+        risks = list(data.get("key_risks") or [])
+        partial_note = (
+            f"Partial review: ~{total_omitted:,} diff chars exceeded automated review limits; "
+            "review remaining files manually before merging."
+        )
+        if not any("partial review" in r.lower() for r in risks):
+            risks.append(partial_note)
+        data["key_risks"] = risks[:5]
     return data
 
 
