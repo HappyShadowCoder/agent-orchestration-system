@@ -123,7 +123,7 @@ def generate_review_overview(
         raw_seq = raw_seq.removeprefix("```mermaid").removeprefix("```").removesuffix("```").strip()
         data["sequence_diagram"] = raw_seq if raw_seq.startswith("sequenceDiagram") else None
 
-    # Enforce in code (not just prompt): failing tests or partial review cannot look green
+    # Enforce in code (not just prompt): failing/timed-out tests or partial review cannot look green
     test_status = (test_results or {}).get("status")
     if test_status == "failed":
         if data.get("verdict") in {"looks_good", "suggestions"}:
@@ -133,6 +133,15 @@ def generate_review_overview(
         risks = list(data.get("key_risks") or [])
         if not any("test" in r.lower() and "fail" in r.lower() for r in risks):
             risks.insert(0, "Target repository test suite failed.")
+        data["key_risks"] = risks[:5]
+    elif test_status == "timeout":
+        if data.get("verdict") in {"looks_good", "suggestions"}:
+            data["verdict"] = "action_required"
+        if data.get("merge_risk") in {"minimal", "low"}:
+            data["merge_risk"] = "medium"
+        risks = list(data.get("key_risks") or [])
+        if not any("timed out" in r.lower() or "timeout" in r.lower() for r in risks):
+            risks.insert(0, "Target repository test suite timed out before completing.")
         data["key_risks"] = risks[:5]
 
     from app.agents.workers import _chunk_diff_by_file
