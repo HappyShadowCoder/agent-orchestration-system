@@ -138,22 +138,51 @@ def _check_timing_attack(line_no: int, code_line: str) -> dict[str, Any] | None:
 _OS_PATH_JOIN_RE = re.compile(r"""\bos\.path\.join\s*\(([^)]+)\)""")
 
 
+_ALL_CAPS_CONST_RE = re.compile(r"""^[A-Z][A-Z0-9_]*$""")
+_DYNAMIC_PATH_ARG_RE = re.compile(
+    r"""^([a-zA-Z_][\w\.]*(\[[^\]]+\]|\([^)]*\))*|f["'].*["'])$"""
+)
+
+
 def _check_path_traversal(line_no: int, code_line: str) -> dict[str, Any] | None:
-    """Flag os.path.join(base, dynamic_arg) regardless of variable name, ignoring constant literals."""
+    """Flag os.path.join(base, dynamic_arg) including subscripts like request.args["f"].
+
+    Skips constant string literals and ALL_CAPS constants (e.g., STATIC_DIR).
+    """
     if "commonpath" in code_line or "relative_to" in code_line:
         return None
     for match in _OS_PATH_JOIN_RE.finditer(code_line):
-        args = [a.strip() for a in match.group(1).split(",") if a.strip()]
+        # Split on top-level commas only so call args like request.args.get("f", "") stay intact
+        raw_args = match.group(1)
+        args: list[str] = []
+        depth = 0
+        in_q: str | None = None
+        buf: list[str] = []
+        for ch in raw_args:
+            if ch in {"'", '"'}:
+                in_q = None if in_q == ch else (ch if in_q is None else in_q)
+            elif in_q is None:
+                if ch in "([":
+                    depth += 1
+                elif ch in ")]":
+                    depth = max(0, depth - 1)
+                elif ch == "," and depth == 0:
+                    args.append("".join(buf).strip())
+                    buf = []
+                    continue
+            buf.append(ch)
+        if buf:
+            args.append("".join(buf).strip())
         if len(args) < 2:
             continue
-        # Inspect every component after the base path; skip pure string literals and __file__/dirname constants
         for arg in args[1:]:
+            if not arg:
+                continue
             if (arg.startswith('"') and arg.endswith('"')) or (arg.startswith("'") and arg.endswith("'")):
                 continue
-            if arg in {"__file__", "os.pardir", ".."}:
+            if arg in {"__file__", "os.pardir", ".."} or _ALL_CAPS_CONST_RE.match(arg):
                 continue
-            # Flag dynamic variable/attribute/call expressions passed as path segments
-            if re.match(r"""^[a-zA-Z_][\w\.\[\]]*(\(.*\))?$""", arg) or arg.startswith("f\"") or arg.startswith("f'"):
+            if _DYNAMIC_PATH_ARG_RE.match(arg):
                 return {
                     "rule_id": "SEC-008",
                     "severity": "critical",
@@ -283,10 +312,22 @@ def scan_diff_for_secrets_and_vulns(diff_text: str) -> list[dict[str, Any]]:
     lines = diff_text.splitlines()
     has_diff_markers = any(line.startswith("+") and not line.startswith("+++") for line in lines)
 
+    in_docstring: str | None = None
     for idx, line in enumerate(lines, start=1):
         if has_diff_markers and (not line.startswith("+") or line.startswith("+++")):
             continue
         raw_line = line[1:] if line.startswith("+") else line
+        stripped = raw_line.strip()
+        # Skip single-line and multi-line triple-quoted docstrings so prose mentioning eval() is ignored
+        if in_docstring is not None:
+            if in_docstring in stripped:
+                in_docstring = None
+            continue
+        if stripped.startswith(('"""', "'''")):
+            delim = stripped[:3]
+            if stripped.count(delim) < 2:
+                in_docstring = delim
+            continue
         if _is_comment_line(raw_line):
             continue
         code_line = _strip_python_comment(raw_line)

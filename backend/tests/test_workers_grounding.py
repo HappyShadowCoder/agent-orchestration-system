@@ -129,19 +129,26 @@ def test_security_node_renumbers_colliding_llm_ids_and_drops_ungrounded():
     assert len(findings) == 3
 
 
-def test_chunk_diff_by_file_preserves_large_multifile_prs():
+def test_chunk_diff_by_file_preserves_large_multifile_prs_and_reports_omissions():
     from app.agents.workers import _chunk_diff_by_file
 
     file_a = "diff --git a/a.py b/a.py\n" + ("+ x = 1\n" * 400)
     file_b = "diff --git a/b.py b/b.py\n" + ("+ y = 2\n" * 400)
     file_c = "diff --git a/c.py b/c.py\n+ z = 3\n"
-    chunks = _chunk_diff_by_file(file_a + file_b + file_c, max_chars=4000)
+    chunks, omitted = _chunk_diff_by_file(file_a + file_b + file_c, max_chars=4000)
     # file_a (~3.2k) gets chunk 1; file_b (~3.2k) + file_c (32B) pack cleanly into chunk 2
     assert len(chunks) == 2
+    assert omitted == 0
     joined = "".join(chunks)
     assert "diff --git a/a.py b/a.py" in joined
     assert "diff --git a/b.py b/b.py" in joined
     assert "diff --git a/c.py b/c.py" in joined
+
+    # Verify anything past max_chunks is reported instead of silently dropped
+    many = "".join(f"diff --git a/f{i}.py b/f{i}.py\n+ a = {i}\n" for i in range(6))
+    capped_chunks, omitted_chars = _chunk_diff_by_file(many, max_chars=40, max_chunks=2)
+    assert len(capped_chunks) == 2
+    assert omitted_chars > 0
 
 
 def test_api_key_middleware_blocks_unauthenticated_when_configured(monkeypatch):

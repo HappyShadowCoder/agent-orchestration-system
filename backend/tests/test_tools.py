@@ -83,3 +83,33 @@ def test_scanner_reviewer_probes_path_traversal_comments_and_token_type():
         {"diff_text": "+ # Never use eval() on untrusted input\n+ x = 1  # avoids eval()\n"}
     )
     assert comment == []
+
+    # 5. Must STILL flag credentials containing '#' inside quotes (quote-aware comment stripping)
+    hash_pw = scan_diff_for_secrets_and_vulns.invoke(
+        {"diff_text": '+ password = "abc#12345"\n'}
+    )
+    assert any(f["rule_id"] == "SEC-002" and f["severity"] == "critical" for f in hash_pw)
+
+    # 6. Must catch subscript path traversal like request.args["f"]
+    subscript_traversal = scan_diff_for_secrets_and_vulns.invoke(
+        {"diff_text": '+ target = os.path.join(BASE_DIR, request.args["f"])\n'}
+    )
+    assert any(f["rule_id"] == "SEC-008" and f["severity"] == "critical" for f in subscript_traversal)
+
+    # 7. Must NOT flag ALL_CAPS constants like STATIC_DIR
+    const_dir = scan_diff_for_secrets_and_vulns.invoke(
+        {"diff_text": "+ path = os.path.join(BASE_DIR, STATIC_DIR)\n"}
+    )
+    assert const_dir == []
+
+    # 8. Must NOT flag docstrings mentioning eval()
+    docstring = scan_diff_for_secrets_and_vulns.invoke(
+        {
+            "diff_text": (
+                '+ """Helper docs.\n'
+                '+ Never use eval() here.\n'
+                '+ """\n'
+            )
+        }
+    )
+    assert docstring == []

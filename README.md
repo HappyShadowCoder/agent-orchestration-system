@@ -43,8 +43,8 @@ Instead of a single-prompt LLM demo, it coordinates specialized agents under a *
 | Capability | What It Does |
 | --- | --- |
 | **Parallel Fan-Out Orchestration** | LangGraph runs `Security`, `Performance & Style`, and `Test-Runner` **concurrently in one superstep**, then hands off to a deterministic coordinator for the **HITL Gate**, Walkthrough, and memory storage—eliminating unnecessary sequential LLM routing calls. |
-| **Per-File Diff Chunking** | Splits large multi-file PRs along `diff --git` boundaries instead of truncating everything past `6,000` characters. |
-| **Isolated Target-Repo Test Runner** | Shallow-clones the PR head and executes its `pytest` suite inside an ephemeral `--network none`, read-only Docker container (`AOS_SANDBOX_IMAGE`). Paste-a-diff runs honestly skip tests instead of running AOS Triage's own suite. |
+| **Per-File Diff Chunking** | Splits large multi-file PRs along `diff --git` boundaries and explicitly reports any `omitted_chars` past the 8-chunk LLM cap instead of silently truncating. |
+| **Isolated Target-Repo Test Runner** | Shallow-clones the PR head and executes its `pytest` suite inside an ephemeral **non-root (`65534:65534`), `--cap-drop ALL`, `no-new-privileges`, `--network none`, read-only** Docker container (`Dockerfile.sandbox` → `AOS_SANDBOX_IMAGE`) with `docker kill` on timeout. Verified locally against a synthetic 4-test repo (caught non-root UID, blocked network & `/repo` writes, and reported deliberate failure); arbitrary repo dependencies still require a pre-built image. Paste-a-diff runs honestly skip tests. |
 | **CodeRabbit-Style Walkthrough** | AI-generated plain-English summary with **Review Effort (`1–5`)**, **Merge Risk (`minimal → critical`)**, **What Changed**, **Key Risks**, **Changed Files** table, and auto-rendered **Mermaid Sequence Diagrams**. |
 | **`.aos.yml` Repo Config** | Supports `profile` (`chill` / `assertive`), glob `path_filters` (skips lockfiles/`dist`), `path_instructions` (folder-specific rules), and `sequence_diagrams` toggle—auto-loaded from GitHub repos (`.aos.yml` or `.coderabbit.yaml`). |
 | **Interactive PR Chat** | Ask follow-up questions inside any run view grounded in the diff, findings, and ChromaDB guidelines—with a one-click toggle to save team preferences back to Memory. |
@@ -87,9 +87,9 @@ flowchart TD
 - **Deterministic smoke suite** (`python backend/evals/run_eval.py`): tests basic static rules (`12/12` sanity check). Because this tiny suite closely mirrors the static scanner rules, it is **not** a measure of real-world recall.
 - **Held-out baseline harness** (`python backend/evals/compare_baselines.py --dataset held_out_prs.jsonl`): compares **`single_llm`** vs. **`static_plus_llm`** vs. **`multi_agent`** on precision, recall, F1, critical HITL accuracy, and latency. No pre-baked claims are included here until evaluated on 30–50 real unseen PRs.
 - **Known limitations:**
-  - `AOS_SANDBOX_IMAGE` defaults to `python:3.11-slim`, which does not pre-install `pytest` or repo dependencies—build a runner image and set `AOS_SANDBOX_IMAGE` to execute target repo tests offline.
-  - Diff chunking caps at 8 chunks × 5,500 chars per run to control LLM token cost.
-  - Set `AOS_API_KEY` before exposing FastAPI beyond localhost.
+  - `Dockerfile.sandbox` pre-installs `pytest`, **not** arbitrary repos' `requirements.txt` packages—build a repo-specific image and set `AOS_SANDBOX_IMAGE` to run complex repos offline.
+  - Diff chunking caps at 8 chunks × 5,500 chars per run to control LLM token cost; omitted characters are visibly reported in summaries/audit logs (and Walkthrough truncates at 16,000 chars with a visible note).
+  - Set `AOS_API_KEY` before exposing FastAPI beyond localhost. The React dashboard sends `Authorization: Bearer <key>` on API calls and uses `fetch` + `ReadableStream` for SSE (prompting once via a `sessionStorage` unlock modal on `401`).
   - Integration tests require PostgreSQL running (`docker compose up -d`).
 
 ## Quickstart
@@ -139,8 +139,8 @@ Then open **http://localhost:5173** → click the **Settings** gear icon (top-ri
 - **Fernet Encryption at Rest:** API tokens saved via Settings are encrypted (`enc:v1:`) using `AOS_ENCRYPTION_KEY` or an auto-generated gitignored `.aos_key` (`0600` permissions). Raw tokens are never returned to the browser.
 - **Fail-Closed Webhooks:** `POST /webhooks/github` rejects unsigned requests (`401`) unless `ALLOW_UNSIGNED_WEBHOOKS=true` is explicitly enabled.
 - **Atomic HITL Resolution:** `POST /escalations/{id}/resolve` uses a conditional SQL `UPDATE ... WHERE id = :id AND status = 'pending'` to prevent double-click races from spawning duplicate resume workers.
-- **Optional API Auth (`AOS_API_KEY`):** When set, all non-public endpoints require a constant-time `Authorization: Bearer <key>` or `X-API-Key: <key>` header (`/health` and HMAC-verified `/webhooks/github` remain accessible).
-- **Subprocess & Container Safety:** External PR tests run inside an ephemeral `--network none`, `--read-only`, memory/CPU/PID-capped Docker container without mounting tokens. Local self-checks enforce repo-root path containment, recursion guarding, 30s timeout, and TTY detachment.
+- **Optional API Auth (`AOS_API_KEY`):** When set, all non-public endpoints require a constant-time `Authorization: Bearer <key>` or `X-API-Key: <key>` header (`/health` and HMAC-verified `/webhooks/github` remain accessible). The React UI supports it across REST and `fetch`-based SSE streams without putting secrets in URL query strings.
+- **Subprocess & Container Safety:** External PR tests run inside an ephemeral `--user 65534:65534`, `--cap-drop ALL`, `--security-opt no-new-privileges`, `--network none`, `--read-only`, memory/CPU/PID-capped Docker container without mounting tokens or the Docker socket, and force-kill the container (`docker kill`) on timeout. Local self-checks enforce repo-root path containment, recursion guarding, 30s timeout, and TTY detachment.
 - **Configurable CORS:** Allowed origins driven by `CORS_ORIGINS` in `.env` / defaults.
 
 ## API Reference

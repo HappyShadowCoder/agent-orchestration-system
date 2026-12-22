@@ -87,6 +87,13 @@ def generate_review_overview(
         if include_sequence_diagram
         else "Set `sequence_diagram` to null."
     )
+    max_overview_chars = 16000
+    diff_excerpt = diff_text[:max_overview_chars]
+    trunc_note = (
+        f"\n[Note: PR diff truncated to first {max_overview_chars:,} of {len(diff_text):,} chars.]"
+        if len(diff_text) > max_overview_chars
+        else ""
+    )
     overview: ReviewOverviewSchema = llm.invoke(
         [
             SystemMessage(
@@ -95,6 +102,7 @@ def generate_review_overview(
                     "Avoid internal jargon (never mention rule IDs like SEC-003, LangGraph, Celery, "
                     "ChromaDB, or interrupt()). Read the actual diff carefully so `what_changed` and "
                     "`file_summaries` accurately describe every changed file—even if there are no findings. "
+                    "If a truncation note is present, mention it briefly instead of pretending you saw the whole diff. "
                     "Rate `review_effort` (1-5) and `merge_risk` (minimal/low/medium/high/critical) honestly. "
                     f"{seq_instruction} "
                     "Keep every field short, specific, and genuinely useful for deciding whether to merge."
@@ -103,7 +111,7 @@ def generate_review_overview(
             HumanMessage(
                 content=(
                     f"Findings & Context:\n{json.dumps(payload, default=str)}\n\n"
-                    f"PR Diff:\n{diff_text[:6000]}"
+                    f"PR Diff:\n{diff_excerpt}{trunc_note}"
                 )
             ),
         ]
