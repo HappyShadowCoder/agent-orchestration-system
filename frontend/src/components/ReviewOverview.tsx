@@ -121,6 +121,7 @@ function getFallbackStatus(detail: RunDetail): {
 
 export function ReviewOverview({ detail, generating, onGenerate }: ReviewOverviewProps) {
   const [copied, setCopied] = useState(false);
+  const [walkthroughOpen, setWalkthroughOpen] = useState(true);
   const [filesOpen, setFilesOpen] = useState(true);
   const [diagramOpen, setDiagramOpen] = useState(true);
 
@@ -162,10 +163,21 @@ export function ReviewOverview({ detail, generating, onGenerate }: ReviewOvervie
   }
 
   return (
-    <div className={`rounded-lg border bg-[#141417] p-5 space-y-3.5 ${TONE_BORDER[badge.tone]}`}>
-      {/* Header row */}
+    <div className={`rounded-lg border bg-[#141417] p-4 sm:p-5 ${TONE_BORDER[badge.tone]}`}>
+      {/* Header row (click toggle smoothly collapses/expands Walkthrough body) */}
       <div className="flex items-start justify-between gap-3 flex-wrap">
-        <div className="flex items-center gap-2.5 flex-wrap">
+        <button
+          type="button"
+          onClick={() => setWalkthroughOpen((p) => !p)}
+          aria-expanded={walkthroughOpen}
+          className="flex items-center gap-2.5 flex-wrap text-left group"
+        >
+          <CaretRight
+            weight="bold"
+            className={`w-3.5 h-3.5 text-[#8B8B95] group-hover:text-[#F5F5F4] transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+              walkthroughOpen ? "rotate-90" : "rotate-0"
+            }`}
+          />
           {badge.tone === "danger" ? (
             <ShieldWarning weight="bold" className="w-4 h-4 text-[#FCA5A5] shrink-0" />
           ) : badge.tone === "amber" ? (
@@ -175,7 +187,7 @@ export function ReviewOverview({ detail, generating, onGenerate }: ReviewOvervie
           ) : (
             <Clock weight="bold" className="w-4 h-4 text-[#A1A1AA] shrink-0" />
           )}
-          <span className="text-xs font-semibold uppercase tracking-[0.06em] text-[#F5F5F4]">
+          <span className="text-xs font-semibold uppercase tracking-[0.06em] text-[#F5F5F4] group-hover:text-[#FDBA74] transition-colors">
             Walkthrough
           </span>
           <span
@@ -204,7 +216,7 @@ export function ReviewOverview({ detail, generating, onGenerate }: ReviewOvervie
                 : ""}
             </span>
           )}
-        </div>
+        </button>
 
         <div className="flex items-center gap-2">
           {!ai && detail.status === "completed" && onGenerate && (
@@ -248,8 +260,25 @@ export function ReviewOverview({ detail, generating, onGenerate }: ReviewOvervie
               </>
             )}
           </button>
+          <button
+            type="button"
+            onClick={() => setWalkthroughOpen((p) => !p)}
+            aria-expanded={walkthroughOpen}
+            className="btn-ghost px-2.5 py-1 text-[11px] text-[#8B8B95] hover:text-[#F5F5F4]"
+          >
+            {walkthroughOpen ? "Collapse" : "Expand"}
+          </button>
         </div>
       </div>
+
+      {/* Smooth CSS Grid accordion body */}
+      <div
+        className={`grid transition-[grid-template-rows,opacity] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          walkthroughOpen ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
+        }`}
+      >
+        <div className="overflow-hidden">
+          <div className="pt-3.5 space-y-3.5">
 
       {/* CodeRabbit-style Walkthrough Metrics Row */}
       {(effort || ai?.merge_risk) && (
@@ -402,6 +431,9 @@ export function ReviewOverview({ detail, generating, onGenerate }: ReviewOvervie
       <div className="pt-2 border-t border-[#26262C] flex items-start gap-2 text-xs">
         <span className="w-20 shrink-0 text-[#FDBA74] font-medium">Next step</span>
         <span className="text-[#D4D4D8]">{nextStep}</span>
+      </div>
+          </div>
+        </div>
       </div>
     </div>
   );
