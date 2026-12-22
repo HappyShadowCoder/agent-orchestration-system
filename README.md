@@ -43,7 +43,9 @@ Instead of a single-prompt LLM demo, it coordinates specialized agents under a *
 | Capability | What It Does |
 | --- | --- |
 | **Supervisor Delegation** | LangGraph cyclic state machine routing between `Security`, `Performance & Style`, `Test-Runner`, and `HITL Gate` with configurable `MAX_ITERATIONS` and confidence thresholds. |
-| **CodeRabbit-Style Walkthrough** | AI-generated plain-English summary with **Review Effort (`1–5`)**, **Merge Risk (`minimal → critical`)**, **What Changed**, **Key Risks**, and a **Changed Files** summary table. |
+| **CodeRabbit-Style Walkthrough** | AI-generated plain-English summary with **Review Effort (`1–5`)**, **Merge Risk (`minimal → critical`)**, **What Changed**, **Key Risks**, **Changed Files** table, and auto-rendered **Mermaid Sequence Diagrams**. |
+| **`.aos.yml` Repo Config** | Supports `profile` (`chill` / `assertive`), glob `path_filters` (skips lockfiles/`dist`), `path_instructions` (folder-specific rules), and `sequence_diagrams` toggle—auto-loaded from GitHub repos (`.aos.yml` or `.coderabbit.yaml`). |
+| **Interactive PR Chat** | Ask follow-up questions inside any run view grounded in the diff, findings, and ChromaDB guidelines—with a one-click toggle to save team preferences back to Memory. |
 | **Multi-Layer Security Scanner** | Combines regex + **Python `ast`** deterministic checks (hardcoded secrets, SQLi via f-string/`%`/`.format`, `yaml.load()`, path traversal, timing attacks, token logging, mutable defaults) with structured LLM analysis (IDOR, missing webhook HMAC) and automatic deduplication. |
 | **ChromaDB Memory & Feedback Loop** | Retrieves repository coding guidelines + past lessons via vector search. Clicking **Not an Issue** on any finding saves a corrective memory so future reviews stop repeating false positives. |
 | **Durable HITL Escalation** | Critical findings pause execution via LangGraph `interrupt()`, persisting state in PostgreSQL (`PostgresSaver`). Approve or override from the inline banner or **Escalations** inbox to resume with `Command(resume=...)`. |
@@ -151,7 +153,8 @@ Then open **http://localhost:5173** → click the **Settings** gear icon (top-ri
 | `GET` | `/runs/{thread_id}` | Full detail: Walkthrough, findings, dismissed items, audit logs, diff, and events |
 | `DELETE` | `/runs/{thread_id}` | Delete run and clean up checkpoints, logs, Redis history, and episodic entry |
 | `GET` | `/runs/{thread_id}/stream` | Server-Sent Events (replays Redis history, then streams live Pub/Sub updates) |
-| `POST` | `/runs/{thread_id}/generate-overview` | Generate or refresh the AI CodeRabbit-style Walkthrough |
+| `POST` | `/runs/{thread_id}/generate-overview` | Generate or refresh the AI CodeRabbit-style Walkthrough & Mermaid diagram |
+| `GET/POST` | `/runs/{thread_id}/chat` | Interactive PR Q&A grounded in diff, findings, and ChromaDB memory |
 | `POST` | `/runs/{thread_id}/post-github-comment` | Post inline GitHub PR review + ```` ```suggestion ```` blocks |
 | `POST` | `/runs/{thread_id}/findings/dismiss` | Mark finding as false positive & store correction in ChromaDB |
 | `DELETE` | `/runs/{thread_id}/findings/dismiss/{id}` | Undo dismissal & remove ChromaDB lesson |

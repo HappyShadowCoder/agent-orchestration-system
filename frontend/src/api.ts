@@ -1,6 +1,7 @@
 import type {
   AIReviewOverview,
   AppSettingsResponse,
+  ChatMessage,
   DismissedFinding,
   Escalation,
   HealthResponse,
@@ -37,10 +38,14 @@ export const api = {
   getRun: (threadId: string) => request<RunDetail>(`/runs/${threadId}`),
   deleteRun: (threadId: string) =>
     request<void>(`/runs/${encodeURIComponent(threadId)}`, { method: "DELETE" }),
-  createRun: (prTitle: string, diffText: string) =>
+  createRun: (prTitle: string, diffText: string, repoConfigYaml?: string) =>
     request<{ id: number; thread_id: string; task_id: string; status: string }>("/runs", {
       method: "POST",
-      body: JSON.stringify({ pr_title: prTitle, diff_text: diffText }),
+      body: JSON.stringify({
+        pr_title: prTitle,
+        diff_text: diffText,
+        repo_config_yaml: repoConfigYaml?.trim() || undefined,
+      }),
     }),
   createRunFromGitHub: (prUrl: string) =>
     request<{
@@ -78,6 +83,13 @@ export const api = {
   undoDismissFinding: (threadId: string, dismissId: number) =>
     request<void>(`/runs/${threadId}/findings/dismiss/${dismissId}`, {
       method: "DELETE",
+    }),
+  listChatMessages: (threadId: string) =>
+    request<ChatMessage[]>(`/runs/${encodeURIComponent(threadId)}/chat`),
+  sendChatMessage: (threadId: string, message: string, saveAsLearning: boolean) =>
+    request<ChatMessage>(`/runs/${encodeURIComponent(threadId)}/chat`, {
+      method: "POST",
+      body: JSON.stringify({ message, save_as_learning: saveAsLearning }),
     }),
   postGitHubComment: (threadId: string) =>
     request<{

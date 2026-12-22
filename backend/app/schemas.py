@@ -7,6 +7,20 @@ from pydantic import BaseModel, Field
 class CreateRunRequest(BaseModel):
     pr_title: str = Field(..., min_length=3, max_length=255)
     diff_text: str = Field(..., min_length=5)
+    repo_config_yaml: str | None = Field(default=None, max_length=20000)
+
+
+class ChatMessageResponse(BaseModel):
+    id: int
+    thread_id: str
+    role: Literal["user", "assistant"]
+    content: str
+    created_at: datetime
+
+
+class ChatMessageRequest(BaseModel):
+    message: str = Field(..., min_length=2, max_length=4000)
+    save_as_learning: bool = False
 
 
 class CreateRunFromGitHubRequest(BaseModel):
@@ -92,6 +106,7 @@ class RunDetailResponse(BaseModel):
     status: str
     final_summary: str | None
     review_overview: dict[str, Any] | None = None
+    repo_config: dict[str, Any] | None = None
     repo_full_name: str | None = None
     pr_number: int | None = None
     github_url: str | None = None

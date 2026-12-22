@@ -32,6 +32,7 @@ from app.db.chroma import (
 from app.db.postgres import (
     DismissedFinding,
     EscalationRequest,
+    PRChatMessage,
     PRRun,
     ToolAuditLog,
     get_db,
@@ -45,6 +46,12 @@ from app.github import (
     post_github_pr_review,
     verify_webhook_signature,
 )
+from app.llm import get_worker_llm
+from app.repo_config import (
+    filter_diff_by_paths,
+    parse_repo_config,
+    summarize_repo_config,
+)
 from app.runtime_settings import (
     get_effective_settings,
     get_public_settings,
@@ -55,6 +62,8 @@ from app.sample_prs import SAMPLE_PRS
 from app.schemas import (
     AddGuidelineRequest,
     AuditLogResponse,
+    ChatMessageRequest,
+    ChatMessageResponse,
     CreateRunFromGitHubRequest,
     CreateRunRequest,
     CreateRunResponse,
@@ -196,6 +205,7 @@ def create_run(payload: CreateRunRequest, db: Session = Depends(get_db)) -> Crea
         thread_id=thread_id,
         pr_title=payload.pr_title.strip(),
         diff_text=payload.diff_text,
+        repo_config_yaml=payload.repo_config_yaml,
         status="queued",
     )
     db.add(pr_run)
@@ -241,6 +251,7 @@ def create_run_from_github(
         thread_id=thread_id,
         pr_title=pr_data["pr_title"][:255],
         diff_text=pr_data["diff_text"],
+        repo_config_yaml=pr_data.get("repo_config_yaml"),
         status="queued",
         repo_full_name=pr_data["repo_full_name"],
         pr_number=pr_data["pr_number"],
@@ -321,6 +332,7 @@ async def github_webhook(
         thread_id=thread_id,
         pr_title=pr_data["pr_title"][:255],
         diff_text=pr_data["diff_text"],
+        repo_config_yaml=pr_data.get("repo_config_yaml"),
         status="queued",
         repo_full_name=pr_data["repo_full_name"],
         pr_number=pr_data["pr_number"],
@@ -371,6 +383,7 @@ def generate_run_overview(thread_id: str, db: Session = Depends(get_db)) -> dict
         test_results=test_results,
         human_decision=human_decision,
         human_feedback=human_feedback,
+        include_sequence_diagram=parse_repo_config(pr_run.repo_config_yaml).sequence_diagrams,
     )
     pr_run.review_overview_json = json.dumps(overview)
     db.commit()
@@ -494,6 +507,7 @@ def delete_run(thread_id: str, db: Session = Depends(get_db)) -> None:
 
     db.query(ToolAuditLog).filter(ToolAuditLog.thread_id == thread_id).delete()
     db.query(DismissedFinding).filter(DismissedFinding.thread_id == thread_id).delete()
+    db.query(PRChatMessage).filter(PRChatMessage.thread_id == thread_id).delete()
     db.query(EscalationRequest).filter(EscalationRequest.thread_id == thread_id).delete()
     db.delete(pr_run)
     db.commit()
@@ -574,6 +588,10 @@ def get_run_detail(thread_id: str, db: Session = Depends(get_db)) -> RunDetailRe
         logger.warning("Could not load Redis event history for %s: %s", thread_id, exc)
         events = []
 
+    cfg = parse_repo_config(pr_run.repo_config_yaml)
+    _, skipped_files = filter_diff_by_paths(pr_run.diff_text, cfg.path_filters)
+    repo_config_summary = summarize_repo_config(cfg, skipped_files)
+
     return RunDetailResponse(
         id=pr_run.id,
         thread_id=pr_run.thread_id,
@@ -582,6 +600,7 @@ def get_run_detail(thread_id: str, db: Session = Depends(get_db)) -> RunDetailRe
         status=pr_run.status,
         final_summary=pr_run.final_summary,
         review_overview=review_overview,
+        repo_config=repo_config_summary,
         repo_full_name=pr_run.repo_full_name,
         pr_number=pr_run.pr_number,
         github_url=pr_run.github_url,
@@ -877,6 +896,119 @@ def undo_dismiss_finding(
         delete_episodic_memory(f"fp-{dismiss_id}")
     except Exception as exc:
         logger.warning("Failed to delete false-positive lesson fp-%s: %s", dismiss_id, exc)
+
+
+@app.get("/runs/{thread_id}/chat", response_model=list[ChatMessageResponse])
+def list_pr_chat_messages(thread_id: str, db: Session = Depends(get_db)) -> list[ChatMessageResponse]:
+    """List interactive Q&A messages for a specific PR review run."""
+    rows = (
+        db.query(PRChatMessage)
+        .filter(PRChatMessage.thread_id == thread_id)
+        .order_by(PRChatMessage.created_at.asc())
+        .all()
+    )
+    return [
+        ChatMessageResponse(
+            id=r.id,
+            thread_id=r.thread_id,
+            role=r.role,  # type: ignore[arg-type]
+            content=r.content,
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]
+
+
+@app.post("/runs/{thread_id}/chat", response_model=ChatMessageResponse, status_code=201)
+def send_pr_chat_message(
+    thread_id: str,
+    payload: ChatMessageRequest,
+    db: Session = Depends(get_db),
+) -> ChatMessageResponse:
+    """Ask a follow-up question about a PR review, grounded in its diff, findings, and memory."""
+    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+
+    pr_run = db.query(PRRun).filter(PRRun.thread_id == thread_id).first()
+    if not pr_run:
+        raise HTTPException(status_code=404, detail=f"Run '{thread_id}' not found.")
+
+    user_text = payload.message.strip()
+    user_msg = PRChatMessage(thread_id=thread_id, role="user", content=user_text)
+    db.add(user_msg)
+    db.commit()
+
+    # Optionally persist explicit team preference into ChromaDB Learnings
+    if payload.save_as_learning:
+        try:
+            store_episodic_memory(
+                thread_id=thread_id,
+                summary=f"TEAM PREFERENCE / LEARNING (from PR chat on '{pr_run.pr_title}'): {user_text}",
+                metadata={
+                    "thread_id": thread_id,
+                    "repo": pr_run.repo_full_name or "local",
+                    "human_decision": "learning",
+                },
+                doc_id=f"learn-{user_msg.id}",
+            )
+        except Exception as exc:
+            logger.warning("Failed to save PR chat learning: %s", exc)
+
+    security_findings: list[dict[str, Any]] = []
+    style_findings: list[dict[str, Any]] = []
+    try:
+        values = get_graph().get_state({"configurable": {"thread_id": thread_id}}).values or {}
+        security_findings = values.get("security_findings") or []
+        style_findings = values.get("style_findings") or []
+    except Exception:
+        pass
+
+    guidelines: list[dict[str, Any]] = []
+    try:
+        guidelines = query_guidelines(f"{pr_run.pr_title}\n{user_text}", k=3)
+    except Exception:
+        pass
+
+    history = (
+        db.query(PRChatMessage)
+        .filter(PRChatMessage.thread_id == thread_id)
+        .order_by(PRChatMessage.created_at.asc())
+        .all()
+    )[-10:]
+
+    lc_messages = [
+        SystemMessage(
+            content=(
+                "You are an expert code reviewer answering follow-up questions about this Pull Request. "
+                "Be concrete, accurate, and concise. Include exact code fixes when asked. "
+                f"PR Title: {pr_run.pr_title}\n"
+                f"Security Findings: {json.dumps(security_findings[:10], default=str)}\n"
+                f"Quality Notes: {json.dumps(style_findings[:10], default=str)}\n"
+                f"Repo Guidelines: {json.dumps(guidelines, default=str)}\n\n"
+                f"PR Diff:\n{pr_run.diff_text[:5500]}"
+            )
+        )
+    ]
+    for msg in history:
+        if msg.role == "user":
+            lc_messages.append(HumanMessage(content=msg.content))
+        else:
+            lc_messages.append(AIMessage(content=msg.content))
+
+    reply = get_worker_llm().invoke(lc_messages)
+    reply_text = str(getattr(reply, "content", reply)).strip()
+
+    assistant_msg = PRChatMessage(thread_id=thread_id, role="assistant", content=reply_text)
+    db.add(assistant_msg)
+    db.commit()
+    db.refresh(assistant_msg)
+
+    return ChatMessageResponse(
+        id=assistant_msg.id,
+        thread_id=assistant_msg.thread_id,
+        role="assistant",
+        content=assistant_msg.content,
+        created_at=assistant_msg.created_at,
+    )
 
 
 @app.get("/memory/guidelines")

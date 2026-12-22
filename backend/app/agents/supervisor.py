@@ -48,6 +48,13 @@ class ReviewOverviewSchema(BaseModel):
         default_factory=list,
         description="One concise plain-English summary entry for each file modified in the diff.",
     )
+    sequence_diagram: str | None = Field(
+        default=None,
+        description=(
+            "Optional valid Mermaid `sequenceDiagram` (no markdown fences) showing key "
+            "component/API/DB interactions when the PR changes async flows, routes, or multi-file calls."
+        ),
+    )
     next_step: str = Field(
         description="1 concrete recommended action before merging."
     )
@@ -61,6 +68,7 @@ def generate_review_overview(
     test_results: dict[str, Any] | None = None,
     human_decision: str | None = None,
     human_feedback: str | None = None,
+    include_sequence_diagram: bool = True,
 ) -> dict[str, Any]:
     """Generate a tailored plain-English Walkthrough directly from the PR diff and findings."""
     llm = get_worker_llm().with_structured_output(ReviewOverviewSchema)
@@ -72,6 +80,13 @@ def generate_review_overview(
         "human_decision": human_decision,
         "human_feedback": human_feedback,
     }
+    seq_instruction = (
+        "Also generate a clean, concise Mermaid `sequenceDiagram` (starting with `sequenceDiagram`, "
+        "no triple backticks, simple alphanumeric participant names, max 8 message lines) in `sequence_diagram` "
+        "if the diff changes routes, service calls, database queries, or async flows."
+        if include_sequence_diagram
+        else "Set `sequence_diagram` to null."
+    )
     overview: ReviewOverviewSchema = llm.invoke(
         [
             SystemMessage(
@@ -81,6 +96,7 @@ def generate_review_overview(
                     "ChromaDB, or interrupt()). Read the actual diff carefully so `what_changed` and "
                     "`file_summaries` accurately describe every changed file—even if there are no findings. "
                     "Rate `review_effort` (1-5) and `merge_risk` (minimal/low/medium/high/critical) honestly. "
+                    f"{seq_instruction} "
                     "Keep every field short, specific, and genuinely useful for deciding whether to merge."
                 )
             ),
@@ -92,7 +108,13 @@ def generate_review_overview(
             ),
         ]
     )
-    return overview.model_dump()
+    data = overview.model_dump()
+    raw_seq = (data.get("sequence_diagram") or "").strip()
+    if raw_seq:
+        # Strip accidental markdown fences if the LLM included them
+        raw_seq = raw_seq.removeprefix("```mermaid").removeprefix("```").removesuffix("```").strip()
+        data["sequence_diagram"] = raw_seq if raw_seq.startswith("sequenceDiagram") else None
+    return data
 
 
 class SupervisorDecision(BaseModel):

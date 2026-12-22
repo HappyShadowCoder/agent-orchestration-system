@@ -77,7 +77,24 @@ export interface AIReviewOverview {
   headline: string;
   key_risks: string[];
   file_summaries?: AIFileSummary[];
+  sequence_diagram?: string | null;
   next_step: string;
+}
+
+export interface RepoConfigSummary {
+  profile: "chill" | "assertive" | string;
+  sequence_diagrams: boolean;
+  path_filters: string[];
+  path_instructions_count: number;
+  skipped_files: string[];
+}
+
+export interface ChatMessage {
+  id: number;
+  thread_id: string;
+  role: "user" | "assistant";
+  content: string;
+  created_at: string;
 }
 
 export interface TestResults {
@@ -151,6 +168,7 @@ export interface RunDetail {
   status: string;
   final_summary: string | null;
   review_overview?: AIReviewOverview | null;
+  repo_config?: RepoConfigSummary | null;
   repo_full_name?: string | null;
   pr_number?: number | null;
   github_url?: string | null;

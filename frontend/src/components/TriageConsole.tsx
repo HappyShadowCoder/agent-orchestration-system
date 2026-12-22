@@ -17,6 +17,7 @@ import {
   DiffViewer,
   type InlineFindingItem,
 } from "./DiffViewer";
+import { PRChatTab } from "./PRChatTab";
 import { ReviewOverview } from "./ReviewOverview";
 import { StatusBadge } from "./StatusBadge";
 
@@ -38,7 +39,7 @@ const PIPELINE_STEPS = [
   { key: "hitl_escalation", label: "HITL Gate" },
 ];
 
-type DetailTab = "timeline" | "findings" | "summary" | "audit" | "diff";
+type DetailTab = "timeline" | "findings" | "summary" | "audit" | "diff" | "chat";
 type InputMode = "diff" | "github";
 
 export function TriageConsole({
@@ -53,6 +54,8 @@ export function TriageConsole({
   const [inputMode, setInputMode] = useState<InputMode>("diff");
   const [prTitle, setPrTitle] = useState("");
   const [diffText, setDiffText] = useState("");
+  const [repoConfigYaml, setRepoConfigYaml] = useState("");
+  const [showYamlConfig, setShowYamlConfig] = useState(false);
   const [githubUrl, setGithubUrl] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -184,7 +187,11 @@ export function TriageConsole({
         setActiveTab("timeline");
       } else {
         if (!prTitle.trim() || !diffText.trim()) return;
-        const created = await api.createRun(prTitle.trim(), diffText);
+        const created = await api.createRun(
+          prTitle.trim(),
+          diffText,
+          repoConfigYaml.trim() || undefined
+        );
         onRunCreated(created.thread_id);
         setActiveTab("timeline");
       }
@@ -381,6 +388,25 @@ export function TriageConsole({
                     className="w-full rounded-md border border-[#26262C] bg-[#0C0C0E] px-3 py-2.5 font-mono text-xs text-[#F5F5F4] placeholder:text-[#52525B] focus:outline-none focus:border-[#F97316] resize-y"
                     required
                   />
+                </div>
+
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowYamlConfig((p) => !p)}
+                    className="text-[11px] font-mono text-[#8B8B95] hover:text-[#FDBA74] transition-colors"
+                  >
+                    {showYamlConfig ? "− Hide optional .aos.yml config" : "+ Attach optional .aos.yml config"}
+                  </button>
+                  {showYamlConfig && (
+                    <textarea
+                      value={repoConfigYaml}
+                      onChange={(e) => setRepoConfigYaml(e.target.value)}
+                      rows={5}
+                      placeholder={"profile: assertive\nsequence_diagrams: true\npath_filters:\n  - '!**/*.lock'\n  - '!dist/**'\npath_instructions:\n  - path: 'app/routes/**'\n    instructions: 'Verify user ownership on every lookup.'"}
+                      className="mt-2 w-full rounded-md border border-[#26262C] bg-[#0C0C0E] px-3 py-2 font-mono text-[11px] text-[#F5F5F4] placeholder:text-[#52525B] focus:outline-none focus:border-[#F97316] resize-y"
+                    />
+                  )}
                 </div>
               </>
             ) : (
@@ -660,6 +686,7 @@ export function TriageConsole({
                 { id: "summary", label: "Summary" },
                 { id: "audit", label: `Tool Audit (${detail.audit_logs.length})` },
                 { id: "diff", label: "Diff" },
+                { id: "chat", label: "Chat" },
               ] as const
             ).map((tab) => (
               <button
@@ -999,6 +1026,8 @@ export function TriageConsole({
                 onUndoDismiss={handleUndoDismiss}
               />
             )}
+
+            {activeTab === "chat" && <PRChatTab threadId={detail.thread_id} />}
           </div>
         </>
       ) : null}

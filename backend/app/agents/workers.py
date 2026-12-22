@@ -12,7 +12,26 @@ from app.agents.tools import (
     scan_diff_for_secrets_and_vulns,
 )
 from app.db.chroma import query_episodic_memory
+from app.db.postgres import PRRun, SessionLocal
+from app.repo_config import (
+    RepoConfig,
+    filter_diff_by_paths,
+    matching_path_instructions,
+    parse_repo_config,
+)
 from app.runtime_settings import get_effective_settings as get_settings
+
+
+def _load_run_repo_config(thread_id: str) -> RepoConfig:
+    """Load optional `.aos.yml` / `.coderabbit.yaml` config attached to this PR run."""
+    db = SessionLocal()
+    try:
+        pr_run = db.query(PRRun).filter(PRRun.thread_id == thread_id).first()
+        return parse_repo_config(pr_run.repo_config_yaml if pr_run else None)
+    except Exception:
+        return RepoConfig()
+    finally:
+        db.close()
 from app.llm import get_worker_llm
 
 
@@ -67,7 +86,9 @@ class StyleReview(BaseModel):
 def security_node(state: AgentState) -> dict:
     settings = get_settings()
     thread_id = state["thread_id"]
-    diff_text = state["diff_text"]
+    repo_cfg = _load_run_repo_config(thread_id)
+    diff_text, _skipped = filter_diff_by_paths(state["diff_text"], repo_cfg.path_filters)
+    path_notes = matching_path_instructions(diff_text, repo_cfg)
     static_findings = scan_diff_for_secrets_and_vulns.invoke({"diff_text": diff_text})
     log_tool_call(
         thread_id=thread_id,
@@ -106,6 +127,7 @@ def security_node(state: AgentState) -> dict:
                 content=(
                     f"PR Title: {state['pr_title']}\n"
                     f"Static Findings: {json.dumps(static_findings)}\n"
+                    f"Path-Specific Repo Instructions: {json.dumps(path_notes)}\n"
                     f"Past Lessons / False Positives: {json.dumps(past_lessons)}\n\n"
                     f"Diff:\n{diff_text[:6000]}"
                 )
@@ -171,7 +193,9 @@ def performance_style_node(state: AgentState) -> dict:
     Low-risk style notes are auto-approved without triggering HITL escalation.
     """
     thread_id = state["thread_id"]
-    diff_text = state["diff_text"]
+    repo_cfg = _load_run_repo_config(thread_id)
+    diff_text, _skipped = filter_diff_by_paths(state["diff_text"], repo_cfg.path_filters)
+    path_notes = matching_path_instructions(diff_text, repo_cfg)
 
     memory_context = lookup_coding_guidelines.invoke(
         {"diff_summary": f"{state['pr_title']}\n{diff_text[:1000]}"}
@@ -205,6 +229,8 @@ def performance_style_node(state: AgentState) -> dict:
             HumanMessage(
                 content=(
                     f"PR Title: {state['pr_title']}\n"
+                    f"Review Profile: {repo_cfg.profile}\n"
+                    f"Path-Specific Repo Instructions: {json.dumps(path_notes)}\n"
                     f"Repo Guidelines: {json.dumps(memory_context['guidelines'])}\n"
                     f"Past PR Lessons: {json.dumps(memory_context['past_lessons'])}\n\n"
                     f"Diff:\n{diff_text[:6000]}"
@@ -214,6 +240,9 @@ def performance_style_node(state: AgentState) -> dict:
     )
 
     findings = [f.model_dump() for f in review.findings]
+    # In "chill" profile (like CodeRabbit's chill mode), suppress low-severity style nitpicks
+    if repo_cfg.profile == "chill":
+        findings = [f for f in findings if f.get("severity") != "low"]
     return {
         "style_findings": findings,
         "messages": [

@@ -11,6 +11,7 @@ import {
 } from "@phosphor-icons/react";
 import { useState } from "react";
 import type { RunDetail } from "../types";
+import { MermaidDiagram } from "./MermaidDiagram";
 
 interface ReviewOverviewProps {
   detail: RunDetail;
@@ -121,6 +122,7 @@ function getFallbackStatus(detail: RunDetail): {
 export function ReviewOverview({ detail, generating, onGenerate }: ReviewOverviewProps) {
   const [copied, setCopied] = useState(false);
   const [filesOpen, setFilesOpen] = useState(true);
+  const [diagramOpen, setDiagramOpen] = useState(true);
 
   const ai = detail.review_overview ?? null;
   const testLabel = !detail.test_results
@@ -185,6 +187,21 @@ export function ReviewOverview({ detail, generating, onGenerate }: ReviewOvervie
             <span className="inline-flex items-center gap-1 rounded-full border border-[#F97316]/25 bg-[#F97316]/10 px-2 py-0.5 text-[10px] font-mono text-[#FDBA74]">
               <Sparkle weight="fill" className="w-2.5 h-2.5" />
               AI Summary
+            </span>
+          )}
+          {detail.repo_config && (
+            <span
+              className="inline-flex items-center rounded-full border border-[#2C2C34] bg-[#0C0C0E] px-2 py-0.5 text-[10px] font-mono text-[#8B8B95]"
+              title={
+                detail.repo_config.skipped_files.length > 0
+                  ? `Ignored: ${detail.repo_config.skipped_files.join(", ")}`
+                  : "Active .aos.yml review profile"
+              }
+            >
+              profile: {detail.repo_config.profile}
+              {detail.repo_config.skipped_files.length > 0
+                ? ` · skipped ${detail.repo_config.skipped_files.length}`
+                : ""}
             </span>
           )}
         </div>
@@ -351,6 +368,31 @@ export function ReviewOverview({ detail, generating, onGenerate }: ReviewOvervie
                   ))}
                 </tbody>
               </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Collapsible Mermaid Sequence Diagram */}
+      {ai?.sequence_diagram && (
+        <div className="border border-[#26262C] rounded-md overflow-hidden bg-[#0C0C0E]">
+          <button
+            type="button"
+            onClick={() => setDiagramOpen((p) => !p)}
+            className="w-full px-3 py-2 flex items-center justify-between text-xs font-medium text-[#D4D4D8] hover:bg-[#141417] transition-colors"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              {diagramOpen ? (
+                <CaretDown weight="bold" className="w-3 h-3 text-[#8B8B95]" />
+              ) : (
+                <CaretRight weight="bold" className="w-3 h-3 text-[#8B8B95]" />
+              )}
+              Sequence Diagram
+            </span>
+          </button>
+          {diagramOpen && (
+            <div className="border-t border-[#26262C]">
+              <MermaidDiagram chart={ai.sequence_diagram} />
             </div>
           )}
         </div>

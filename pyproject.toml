@@ -40,6 +40,8 @@ dependencies = [
     "httpx>=0.28.0",
     # Fernet encryption for API tokens stored at rest in PostgreSQL
     "cryptography>=43.0.0",
+    # .aos.yml repository configuration parsing
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]

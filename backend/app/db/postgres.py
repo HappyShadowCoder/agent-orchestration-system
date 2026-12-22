@@ -36,6 +36,8 @@ class PRRun(Base):
     final_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     # JSON-encoded AI-generated plain-English Review Overview (verdict, what_changed, headline, key_risks, next_step)
     review_overview_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Optional `.aos.yml` / `.coderabbit.yaml` repository config snapshot applied to this run
+    repo_config_yaml: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Optional GitHub PR metadata (populated by /runs/from-github or /webhooks/github)
     repo_full_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     pr_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -127,6 +129,20 @@ class DismissedFinding(Base):
     )
 
 
+class PRChatMessage(Base):
+    """Stores interactive Q&A messages about a specific PR review run."""
+
+    __tablename__ = "pr_chat_messages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    thread_id: Mapped[str] = mapped_column(String(64), index=True)
+    role: Mapped[str] = mapped_column(String(16))  # "user" or "assistant"
+    content: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+
+
 def get_db() -> Generator[Session, None, None]:
     """FastAPI dependency that yields a SQLAlchemy session and closes it safely."""
     db = SessionLocal()
@@ -168,5 +184,6 @@ def init_db() -> None:
         conn.execute(text("ALTER TABLE pr_runs ADD COLUMN IF NOT EXISTS github_url VARCHAR(500)"))
         conn.execute(text("ALTER TABLE pr_runs ADD COLUMN IF NOT EXISTS github_comment_url VARCHAR(500)"))
         conn.execute(text("ALTER TABLE pr_runs ADD COLUMN IF NOT EXISTS review_overview_json TEXT"))
+        conn.execute(text("ALTER TABLE pr_runs ADD COLUMN IF NOT EXISTS repo_config_yaml TEXT"))
     checkpointer = get_checkpointer()
     checkpointer.setup()

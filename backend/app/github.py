@@ -56,8 +56,28 @@ def _github_headers(accept: str = "application/vnd.github+json") -> dict[str, st
     return headers
 
 
+def fetch_repo_config_yaml(owner: str, repo: str, ref: str | None = None) -> str | None:
+    """Fetch `.aos.yml`, `.aos.yaml`, or `.coderabbit.yaml` from a GitHub repo root if present."""
+    candidates = [".aos.yml", ".aos.yaml", ".coderabbit.yaml", ".coderabbit.yml"]
+    with httpx.Client(timeout=10.0, follow_redirects=True) as client:
+        for name in candidates:
+            url = f"https://api.github.com/repos/{owner}/{repo}/contents/{name}"
+            params = {"ref": ref} if ref else None
+            try:
+                res = client.get(
+                    url,
+                    headers=_github_headers("application/vnd.github.raw"),
+                    params=params,
+                )
+                if res.status_code == 200 and res.text.strip():
+                    return res.text[:20000]
+            except Exception:
+                continue
+    return None
+
+
 def fetch_github_pr(owner: str, repo: str, pr_number: int) -> dict[str, Any]:
-    """Fetch PR metadata (title, HTML URL) and unified diff from the GitHub REST API."""
+    """Fetch PR metadata (title, HTML URL), unified diff, and optional `.aos.yml` config."""
     api_url = f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}"
     with httpx.Client(timeout=20.0, follow_redirects=True) as client:
         meta_res = client.get(api_url, headers=_github_headers("application/vnd.github+json"))
@@ -68,12 +88,16 @@ def fetch_github_pr(owner: str, repo: str, pr_number: int) -> dict[str, Any]:
         diff_res.raise_for_status()
         diff_text = diff_res.text
 
+    head_sha = (meta.get("head") or {}).get("sha")
+    repo_config_yaml = fetch_repo_config_yaml(owner, repo, ref=head_sha)
+
     return {
         "repo_full_name": f"{owner}/{repo}",
         "pr_number": pr_number,
         "pr_title": meta.get("title") or f"PR #{pr_number}",
         "github_url": meta.get("html_url") or f"https://github.com/{owner}/{repo}/pull/{pr_number}",
         "diff_text": diff_text[:30000],  # Cap huge diffs to control LLM context costs
+        "repo_config_yaml": repo_config_yaml,
     }
 
 
@@ -326,6 +350,17 @@ def format_pr_comment_markdown(
             lines.extend(["", "### Key Things to Notice"])
             for item in risks:
                 lines.append(f"- {item}")
+        seq = str(review_overview.get("sequence_diagram") or "").strip()
+        if seq.startswith("sequenceDiagram"):
+            lines.extend(
+                [
+                    "",
+                    "### Flow Diagram",
+                    "```mermaid",
+                    seq,
+                    "```",
+                ]
+            )
         next_step = review_overview.get("next_step")
         if next_step:
             lines.extend(["", f"**Recommended next step:** {next_step}"])
