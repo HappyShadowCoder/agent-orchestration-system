@@ -14,7 +14,7 @@
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/pytest-25_passing-22C55E?style=flat-square" alt="25 tests passing" />
+    <img src="https://img.shields.io/badge/pytest-32_passing-22C55E?style=flat-square" alt="32 tests passing" />
     <img src="https://img.shields.io/badge/blind_PR_recall-100%25_(12%2F12)-F97316?style=flat-square" alt="100% blind recall" />
     <img src="https://img.shields.io/badge/tokens_at_rest-Fernet_Encrypted-F59E0B?style=flat-square" alt="Fernet encrypted" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-52525B?style=flat-square" alt="MIT License" /></a>
@@ -46,7 +46,8 @@ Instead of a single-prompt LLM demo, it coordinates specialized agents under a *
 | **CodeRabbit-Style Walkthrough** | AI-generated plain-English summary with **Review Effort (`1–5`)**, **Merge Risk (`minimal → critical`)**, **What Changed**, **Key Risks**, **Changed Files** table, and auto-rendered **Mermaid Sequence Diagrams**. |
 | **`.aos.yml` Repo Config** | Supports `profile` (`chill` / `assertive`), glob `path_filters` (skips lockfiles/`dist`), `path_instructions` (folder-specific rules), and `sequence_diagrams` toggle—auto-loaded from GitHub repos (`.aos.yml` or `.coderabbit.yaml`). |
 | **Interactive PR Chat** | Ask follow-up questions inside any run view grounded in the diff, findings, and ChromaDB guidelines—with a one-click toggle to save team preferences back to Memory. |
-| **Multi-Layer Security Scanner** | Combines regex + **Python `ast`** deterministic checks (hardcoded secrets, SQLi via f-string/`%`/`.format`, `yaml.load()`, path traversal, timing attacks, token logging, mutable defaults) with structured LLM analysis (IDOR, missing webhook HMAC) and automatic deduplication. |
+| **Multi-Layer Security Scanner** | Combines regex + **Python `ast`** + multi-line SQLi deterministic checks (hardcoded secrets, single/multi-line SQLi via f-string/`%`/`.format`, `yaml.load()`, path traversal, timing attacks, token logging, mutable defaults) with **evidence-grounded** LLM analysis (IDOR, SSRF, missing webhook HMAC), non-colliding `AI-SEC-XX` IDs, and automatic deduplication. |
+| **Hallucination-Guarded Style & Perf Review** | Checks diff against ChromaDB guidelines and semantic/inverted-logic bugs; discards any LLM finding whose `snippet` isn't verbatim in the diff or falsely claims missing type annotations, deduplicates repeats, and anchors every note to its exact line number. |
 | **ChromaDB Memory & Feedback Loop** | Retrieves repository coding guidelines + past lessons via vector search. Clicking **Not an Issue** on any finding saves a corrective memory so future reviews stop repeating false positives. |
 | **Durable HITL Escalation** | Critical findings pause execution via LangGraph `interrupt()`, persisting state in PostgreSQL (`PostgresSaver`). Approve or override from the inline banner or **Escalations** inbox to resume with `Command(resume=...)`. |
 | **Inline GitHub PR Reviews** | Import any public/private PR URL or wire `/webhooks/github`, then publish line-by-line review comments with one-click ```` ```suggestion ```` patches directly onto GitHub. |
@@ -194,12 +195,13 @@ agent-orchestration-system/
 │   │   ├── security.py           # Fernet encryption at rest
 │   │   ├── runtime_settings.py   # DB overrides, token tests, model metadata guide
 │   │   ├── github.py             # Diff line parser, inline review poster, webhook HMAC
+│   │   ├── repo_config.py        # Safe .aos.yml / .coderabbit.yaml parser & path filters
 │   │   ├── db/                   # SQLAlchemy models, PostgresSaver, ChromaDB client
 │   │   ├── llm/router.py         # OpenAI / Anthropic factory with fallback
-│   │   ├── agents/               # State, Supervisor, Walkthrough, Workers, AST/regex tools
+│   │   ├── agents/               # State, Supervisor, Walkthrough, grounded Workers, AST/regex tools
 │   │   └── worker/               # Celery app, tasks, Redis Pub/Sub & replay list
 │   ├── evals/                    # Deterministic security & HITL eval benchmark
-│   └── tests/                    # 25 unit & integration tests
+│   └── tests/                    # 32 unit & integration tests
 └── frontend/
     └── src/                      # React 19 + Vite + Tailwind v4 dark/orange dashboard
 ```
