@@ -45,6 +45,13 @@ class Settings(BaseSettings):
     github_token: str | None = None
     github_webhook_secret: str | None = None
 
+    # Security hardening settings
+    # Fernet key (base64 url-safe 32 bytes) used to encrypt API tokens at rest in Postgres
+    aos_encryption_key: str | None = None
+    # Fail-closed by default: unsigned /webhooks/github requests are rejected unless explicitly allowed
+    allow_unsigned_webhooks: bool = False
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000"
+
     def is_provider_configured(self, provider: ProviderName) -> bool:
         """Check whether a non-placeholder API key exists for the given provider."""
         key = self.openai_api_key if provider == "openai" else self.anthropic_api_key

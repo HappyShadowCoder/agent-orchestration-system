@@ -1,5 +1,7 @@
 import type {
+  AIReviewOverview,
   AppSettingsResponse,
+  DismissedFinding,
   Escalation,
   HealthResponse,
   MemoryItem,
@@ -33,6 +35,8 @@ export const api = {
   getSamplePRs: () => request<SamplePR[]>("/sample-prs"),
   listRuns: () => request<RunSummary[]>("/runs"),
   getRun: (threadId: string) => request<RunDetail>(`/runs/${threadId}`),
+  deleteRun: (threadId: string) =>
+    request<void>(`/runs/${encodeURIComponent(threadId)}`, { method: "DELETE" }),
   createRun: (prTitle: string, diffText: string) =>
     request<{ id: number; thread_id: string; task_id: string; status: string }>("/runs", {
       method: "POST",
@@ -51,11 +55,38 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ pr_url: prUrl }),
     }),
-  postGitHubComment: (threadId: string) =>
-    request<{ comment_url: string; thread_id: string }>(
-      `/runs/${threadId}/post-github-comment`,
+  generateOverview: (threadId: string) =>
+    request<{ thread_id: string; review_overview: AIReviewOverview }>(
+      `/runs/${threadId}/generate-overview`,
       { method: "POST" }
     ),
+  dismissFinding: (
+    threadId: string,
+    payload: {
+      finding_kind: "security" | "style";
+      fingerprint: string;
+      rule_id?: string | null;
+      message: string;
+      snippet?: string | null;
+      reason?: string;
+    }
+  ) =>
+    request<DismissedFinding>(`/runs/${threadId}/findings/dismiss`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  undoDismissFinding: (threadId: string, dismissId: number) =>
+    request<void>(`/runs/${threadId}/findings/dismiss/${dismissId}`, {
+      method: "DELETE",
+    }),
+  postGitHubComment: (threadId: string) =>
+    request<{
+      comment_url: string;
+      thread_id: string;
+      inline_comments_posted?: number;
+      mode?: string;
+      event?: string;
+    }>(`/runs/${threadId}/post-github-comment`, { method: "POST" }),
   listEscalations: (status?: string) =>
     request<Escalation[]>(status ? `/escalations?status=${encodeURIComponent(status)}` : "/escalations"),
   resolveEscalation: (id: number, decision: "approved" | "rejected", feedback: string) =>

@@ -102,16 +102,27 @@ def store_episodic_memory(
     thread_id: str,
     summary: str,
     metadata: dict[str, Any] | None = None,
-) -> None:
-    """Persist a completed PR review or HITL decision so future runs can learn from it."""
+    doc_id: str | None = None,
+) -> str:
+    """Persist a completed PR review, HITL decision, or false-positive correction."""
     collection = _get_collection(EPISODIC_COLLECTION)
     vector = get_embeddings().embed_query(summary)
+    target_id = doc_id or f"run-{thread_id}"
     collection.upsert(
-        ids=[f"run-{thread_id}"],
+        ids=[target_id],
         documents=[summary],
         embeddings=[vector],
         metadatas=[metadata or {"thread_id": thread_id}],
     )
+    return target_id
+
+
+def delete_episodic_memory(doc_id: str) -> None:
+    """Delete an episodic memory document by ID (e.g., when undoing a false-positive dismissal)."""
+    collection = _get_collection(EPISODIC_COLLECTION)
+    if collection.count() == 0:
+        return
+    collection.delete(ids=[doc_id])
 
 
 def list_guidelines() -> list[dict[str, Any]]:

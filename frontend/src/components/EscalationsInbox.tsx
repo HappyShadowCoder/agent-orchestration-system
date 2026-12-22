@@ -39,7 +39,7 @@ export function EscalationsInbox({
     <div className="space-y-5 animate-enter">
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
-          <h2 className="font-serif text-3xl tracking-tight text-[#F5F5F4]">
+          <h2 className="text-2xl sm:text-3xl font-semibold tracking-[-0.03em] text-[#F4F4F5]">
             HITL Escalation Queue
           </h2>
           <p className="text-sm text-[#8B8B95] mt-1">

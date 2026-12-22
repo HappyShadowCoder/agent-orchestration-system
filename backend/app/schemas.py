@@ -62,6 +62,28 @@ class EscalationResponse(BaseModel):
     resolved_at: datetime | None
 
 
+class DismissedFindingResponse(BaseModel):
+    id: int
+    thread_id: str
+    repo_full_name: str | None = None
+    finding_kind: str
+    fingerprint: str
+    rule_id: str | None = None
+    message: str
+    snippet: str | None = None
+    reason: str | None = None
+    created_at: datetime
+
+
+class DismissFindingRequest(BaseModel):
+    finding_kind: Literal["security", "style"]
+    fingerprint: str = Field(..., min_length=3, max_length=255)
+    rule_id: str | None = Field(default=None, max_length=64)
+    message: str = Field(..., min_length=3, max_length=2000)
+    snippet: str | None = Field(default=None, max_length=1000)
+    reason: str = Field(default="Marked as false positive / accepted pattern.", max_length=1000)
+
+
 class RunDetailResponse(BaseModel):
     id: int
     thread_id: str
@@ -69,6 +91,7 @@ class RunDetailResponse(BaseModel):
     diff_text: str
     status: str
     final_summary: str | None
+    review_overview: dict[str, Any] | None = None
     repo_full_name: str | None = None
     pr_number: int | None = None
     github_url: str | None = None
@@ -82,6 +105,7 @@ class RunDetailResponse(BaseModel):
     human_feedback: str | None = None
     audit_logs: list[AuditLogResponse] = Field(default_factory=list)
     escalations: list[EscalationResponse] = Field(default_factory=list)
+    dismissed_findings: list[DismissedFindingResponse] = Field(default_factory=list)
     events: list[dict[str, Any]] = Field(default_factory=list)
 
 

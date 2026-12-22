@@ -1,3 +1,4 @@
+import ast
 import os
 import re
 import subprocess
@@ -30,14 +31,20 @@ _SECURITY_PATTERNS: list[tuple[str, str, re.Pattern[str], str]] = [
     (
         "SEC-003",
         "critical",
-        re.compile(r"""(execute|raw)\(\s*f["'].*(SELECT|INSERT|UPDATE|DELETE)|f["'].*(SELECT|INSERT|UPDATE|DELETE).*\{""", re.IGNORECASE),
-        "Potential SQL injection via f-string interpolation.",
+        re.compile(
+            r"""((execute|raw)\(\s*f["'].*(SELECT|INSERT|UPDATE|DELETE)|"""
+            r"""f["'].*(SELECT|INSERT|UPDATE|DELETE).*\{|"""
+            r"""["'].*(SELECT|INSERT|UPDATE|DELETE).*["']\s*%\s*|"""
+            r"""["'].*(SELECT|INSERT|UPDATE|DELETE).*["']\s*\.format\()""",
+            re.IGNORECASE,
+        ),
+        "Potential SQL injection via unsafe string interpolation/formatting.",
     ),
     (
         "SEC-004",
         "high",
-        re.compile(r"""\b(eval|exec)\s*\(|shell\s*=\s*True"""),
-        "Dangerous code execution or shell=True subprocess call detected.",
+        re.compile(r"""\b(eval|exec)\s*\(|shell\s*=\s*True|\bpickle\.loads?\s*\("""),
+        "Dangerous code execution, pickle deserialization, or shell=True subprocess call detected.",
     ),
     (
         "SEC-005",
@@ -45,7 +52,87 @@ _SECURITY_PATTERNS: list[tuple[str, str, re.Pattern[str], str]] = [
         re.compile(r"""(dangerouslySetInnerHTML|\.innerHTML\s*=)"""),
         "Potential XSS sink detected in frontend code.",
     ),
+    (
+        "SEC-006",
+        "critical",
+        re.compile(r"""\byaml\.load\s*\((?![^)]*SafeLoader)"""),
+        "Unsafe yaml.load() without SafeLoader allows arbitrary code execution; use yaml.safe_load().",
+    ),
+    (
+        "SEC-007",
+        "high",
+        re.compile(
+            r"""\b(logger\.(debug|info|warning|error|critical)|print)\s*\([^)]*\b(token|api_key|secret|password)\b""",
+            re.IGNORECASE,
+        ),
+        "Sensitive token, secret, or password may be leaked into application logs.",
+    ),
+    (
+        "SEC-008",
+        "critical",
+        re.compile(r"""\bos\.path\.join\s*\([^)]*,\s*[a-zA-Z_]*(file|path|name|target)""", re.IGNORECASE),
+        "Potential path traversal: user-supplied filename joined directly into a filesystem path without containment check.",
+    ),
+    (
+        "SEC-009",
+        "medium",
+        re.compile(
+            r"""return\s+.*\b(provided|token|secret|password|signature|digest)\b\s*==\s*""",
+            re.IGNORECASE,
+        ),
+        "Secret/token compared with '=='; use hmac.compare_digest() to prevent timing attacks.",
+    ),
 ]
+
+
+def _scan_python_ast_added_lines(
+    added_lines: list[tuple[int, str]],
+) -> list[dict[str, Any]]:
+    """Use Python's ast module to catch structural bugs (e.g., mutable default args) safely."""
+    findings: list[dict[str, Any]] = []
+    # Match def lines directly via regex + ast fallback so partial diffs still parse cleanly
+    mutable_default_re = re.compile(r"""^\s*(async\s+)?def\s+\w+\([^)]*=\s*(\[\]|\{\}|set\(\))""")
+    for line_no, text in added_lines:
+        if mutable_default_re.search(text):
+            findings.append(
+                {
+                    "rule_id": "BUG-001",
+                    "severity": "medium",
+                    "line": line_no,
+                    "snippet": text.strip()[:120],
+                    "message": "Mutable default argument ([], {}, set()) is shared across calls; default to None and initialize inside the function.",
+                }
+            )
+    # Try parsing the full added snippet as Python AST to catch multi-line mutable defaults too
+    code = "\n".join(text for _, text in added_lines)
+    if code.strip():
+        try:
+            tree = ast.parse(code)
+            seen_snippets = {f["snippet"] for f in findings}
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    defaults = list(node.args.defaults) + [
+                        d for d in node.args.kw_defaults if d is not None
+                    ]
+                    if any(isinstance(d, (ast.List, ast.Dict, ast.Set)) for d in defaults):
+                        idx = node.lineno - 1
+                        if 0 <= idx < len(added_lines):
+                            line_no, raw = added_lines[idx]
+                            snip = raw.strip()[:120]
+                            if snip not in seen_snippets:
+                                seen_snippets.add(snip)
+                                findings.append(
+                                    {
+                                        "rule_id": "BUG-001",
+                                        "severity": "medium",
+                                        "line": line_no,
+                                        "snippet": snip,
+                                        "message": f"Function '{node.name}' uses a mutable default argument shared across calls; use None instead.",
+                                    }
+                                )
+        except SyntaxError:
+            pass
+    return findings
 
 
 def log_tool_call(
@@ -77,8 +164,9 @@ def log_tool_call(
 
 @tool
 def scan_diff_for_secrets_and_vulns(diff_text: str) -> list[dict[str, Any]]:
-    """Run static regex checks on added lines in a PR diff for secrets, SQLi, XSS, and unsafe calls."""
+    """Run static regex + Python AST checks on added lines in a PR diff."""
     findings: list[dict[str, Any]] = []
+    added_lines: list[tuple[int, str]] = []
     lines = diff_text.splitlines()
     # Focus on added lines in unified diffs; if not a unified diff, scan all lines
     has_diff_markers = any(line.startswith("+") and not line.startswith("+++") for line in lines)
@@ -87,6 +175,7 @@ def scan_diff_for_secrets_and_vulns(diff_text: str) -> list[dict[str, Any]]:
         if has_diff_markers and (not line.startswith("+") or line.startswith("+++")):
             continue
         clean_line = line[1:] if line.startswith("+") else line
+        added_lines.append((idx, clean_line))
         for rule_id, severity, pattern, message in _SECURITY_PATTERNS:
             if pattern.search(clean_line):
                 findings.append(
@@ -98,6 +187,7 @@ def scan_diff_for_secrets_and_vulns(diff_text: str) -> list[dict[str, Any]]:
                         "message": message,
                     }
                 )
+    findings.extend(_scan_python_ast_added_lines(added_lines))
     return findings
 
 
@@ -115,6 +205,22 @@ def lookup_coding_guidelines(diff_summary: str) -> dict[str, Any]:
 @tool
 def run_sandboxed_pytest(target_path: str = "backend/tests") -> dict[str, Any]:
     """Execute pytest in a subprocess with a 30s timeout and return structured pass/fail results."""
+    path = Path(target_path)
+    if not path.is_absolute():
+        path = (_REPO_ROOT / path).resolve()
+    else:
+        path = path.resolve()
+
+    # Always enforce path containment before any other guard (prevents traversal outside repo root)
+    try:
+        path.relative_to(_REPO_ROOT.resolve())
+    except ValueError:
+        return {
+            "status": "skipped",
+            "exit_code": -1,
+            "summary": f"Rejected test path outside repository root: '{target_path}'.",
+        }
+
     # Prevent infinite recursion if pytest itself invokes the test_runner agent
     if os.environ.get("AOS_TEST_RUNNER_ACTIVE") == "1":
         return {
@@ -122,10 +228,6 @@ def run_sandboxed_pytest(target_path: str = "backend/tests") -> dict[str, Any]:
             "exit_code": 0,
             "summary": "Skipped recursive pytest execution inside active test runner.",
         }
-
-    path = Path(target_path)
-    if not path.is_absolute():
-        path = _REPO_ROOT / path
 
     if not path.exists():
         return {
@@ -138,11 +240,14 @@ def run_sandboxed_pytest(target_path: str = "backend/tests") -> dict[str, Any]:
         env = {**os.environ, "AOS_TEST_RUNNER_ACTIVE": "1"}
         proc = subprocess.run(
             [sys.executable, "-m", "pytest", str(path), "-q", "--tb=short"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=30,
             cwd=str(_REPO_ROOT),
             env=env,
+            # Detach from parent controlling TTY so pytest never pauses on SIGTTIN/SIGTTOU
+            start_new_session=True,
         )
         output = (proc.stdout + "\n" + proc.stderr).strip()
         # pytest exit code 5 means no tests were collected

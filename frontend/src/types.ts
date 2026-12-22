@@ -47,16 +47,37 @@ export interface SecurityFinding {
   rule_id?: string;
   severity: "critical" | "high" | "medium" | "low" | string;
   line?: number;
-  snippet?: string;
+  file_path?: string | null;
+  snippet?: string | null;
   message: string;
   recommendation?: string;
+  suggested_fix?: string | null;
 }
 
 export interface StyleFinding {
   category: string;
   severity: string;
+  file_path?: string | null;
+  snippet?: string | null;
   message: string;
   suggestion?: string;
+  suggested_fix?: string | null;
+}
+
+export interface AIFileSummary {
+  path: string;
+  summary: string;
+}
+
+export interface AIReviewOverview {
+  verdict: "looks_good" | "suggestions" | "action_required" | "needs_decision" | string;
+  review_effort?: number | null;
+  merge_risk?: "minimal" | "low" | "medium" | "high" | "critical" | string | null;
+  what_changed: string;
+  headline: string;
+  key_risks: string[];
+  file_summaries?: AIFileSummary[];
+  next_step: string;
 }
 
 export interface TestResults {
@@ -109,6 +130,19 @@ export interface RunEvent {
   };
 }
 
+export interface DismissedFinding {
+  id: number;
+  thread_id: string;
+  repo_full_name: string | null;
+  finding_kind: "security" | "style" | string;
+  fingerprint: string;
+  rule_id: string | null;
+  message: string;
+  snippet: string | null;
+  reason: string | null;
+  created_at: string;
+}
+
 export interface RunDetail {
   id: number;
   thread_id: string;
@@ -116,6 +150,7 @@ export interface RunDetail {
   diff_text: string;
   status: string;
   final_summary: string | null;
+  review_overview?: AIReviewOverview | null;
   repo_full_name?: string | null;
   pr_number?: number | null;
   github_url?: string | null;
@@ -129,6 +164,7 @@ export interface RunDetail {
   human_feedback: string | null;
   audit_logs: AuditLog[];
   escalations: Escalation[];
+  dismissed_findings: DismissedFinding[];
   events: RunEvent[];
 }
 
@@ -170,6 +206,15 @@ export interface AppSettingsResponse {
     anthropic: string[];
     embeddings: string[];
   };
+  model_meta?: Record<
+    string,
+    {
+      tier: string;
+      speed: string;
+      cost: string;
+      expect: string;
+    }
+  >;
 }
 
 export interface UpdateSettingsPayload {

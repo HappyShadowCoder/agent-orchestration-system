@@ -4,6 +4,7 @@ from typing import Any, Literal
 import httpx
 
 from app.config import ProviderName, Settings, get_settings
+from app.security import decrypt_secret, encrypt_secret
 
 # Curated model catalog shown in the React Settings container (users can also enter a custom model)
 MODEL_CATALOG: dict[str, list[str]] = {
@@ -25,6 +26,82 @@ MODEL_CATALOG: dict[str, list[str]] = {
         "text-embedding-3-small",
         "text-embedding-3-large",
     ],
+}
+
+# Plain-English expectations for each model shown inside the Settings UI
+MODEL_METADATA: dict[str, dict[str, str]] = {
+    "gpt-4o": {
+        "tier": "Recommended",
+        "speed": "Medium",
+        "cost": "$$",
+        "expect": "Best OpenAI balance for real PR reviews: catches subtle SQLi, IDOR, and async bugs with low false positives.",
+    },
+    "gpt-4.1": {
+        "tier": "Recommended",
+        "speed": "Medium",
+        "cost": "$$",
+        "expect": "Strong instruction following and structured code-review fixes on multi-file diffs.",
+    },
+    "gpt-4o-mini": {
+        "tier": "Budget / Fast",
+        "speed": "Fast",
+        "cost": "$",
+        "expect": "Great for quick local tests & routing, but misses subtle security flaws (timing attacks, IDOR) and may hallucinate style notes.",
+    },
+    "gpt-4.1-mini": {
+        "tier": "Balanced",
+        "speed": "Fast",
+        "cost": "$",
+        "expect": "Sharper than gpt-4o-mini at similar speed; solid budget pick for workers.",
+    },
+    "gpt-4.1-nano": {
+        "tier": "Ultra-Fast",
+        "speed": "Fastest",
+        "cost": "$",
+        "expect": "Cheapest option for smoke tests only—expect lower security recall.",
+    },
+    "o3-mini": {
+        "tier": "Reasoning",
+        "speed": "Slower",
+        "cost": "$$",
+        "expect": "Deep logic tracing on tricky algorithms, billing math, or concurrency PRs.",
+    },
+    "claude-sonnet-4-20250514": {
+        "tier": "Recommended",
+        "speed": "Medium",
+        "cost": "$$",
+        "expect": "Top overall code-review quality, crisp plain-English walkthroughs, and accurate suggested fixes.",
+    },
+    "claude-3-7-sonnet-latest": {
+        "tier": "Balanced",
+        "speed": "Medium",
+        "cost": "$$",
+        "expect": "Strong security & architecture analysis with low false-positive noise.",
+    },
+    "claude-3-5-sonnet-latest": {
+        "tier": "Balanced",
+        "speed": "Medium",
+        "cost": "$$",
+        "expect": "Reliable multi-file PR reviewer with clean Python/TypeScript fix suggestions.",
+    },
+    "claude-3-5-haiku-latest": {
+        "tier": "Budget / Fast",
+        "speed": "Fast",
+        "cost": "$",
+        "expect": "Fast & inexpensive for routing or simple PRs; pair with Sonnet for security-critical reviews.",
+    },
+    "text-embedding-3-small": {
+        "tier": "Recommended",
+        "speed": "Fast",
+        "cost": "$",
+        "expect": "Default ChromaDB embedding model. Fast, cheap, and accurate for repo guidelines.",
+    },
+    "text-embedding-3-large": {
+        "tier": "High Accuracy",
+        "speed": "Medium",
+        "cost": "$$",
+        "expect": "Higher semantic recall for very large guideline libraries (re-index if switching).",
+    },
 }
 
 SECRET_KEYS = {
@@ -83,8 +160,9 @@ def get_effective_settings() -> Settings:
         if key not in ALLOWED_SETTING_KEYS:
             continue
         if key in SECRET_KEYS:
-            # Empty string in DB explicitly clears a token
-            setattr(base, key, raw_val or None)
+            # Decrypt Fernet-encrypted secrets stored at rest; empty string clears the token
+            decrypted = decrypt_secret(raw_val) if raw_val else ""
+            setattr(base, key, decrypted or None)
         elif key == "max_iterations":
             try:
                 base.max_iterations = max(1, min(30, int(raw_val)))
@@ -144,6 +222,7 @@ def get_public_settings() -> dict[str, Any]:
             "hitl_require_approval_for_critical": s.hitl_require_approval_for_critical,
         },
         "catalog": MODEL_CATALOG,
+        "model_meta": MODEL_METADATA,
     }
 
 
@@ -177,7 +256,7 @@ def update_runtime_settings(updates: dict[str, Any]) -> dict[str, Any]:
             if key in SECRET_KEYS:
                 stripped = str(value).strip()
                 if stripped:
-                    _upsert(key, stripped)
+                    _upsert(key, encrypt_secret(stripped))
             elif key == "hitl_require_approval_for_critical":
                 _upsert(key, "true" if value else "false")
             else:

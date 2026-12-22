@@ -24,10 +24,7 @@ if [ ! -d "$ROOT_DIR/.venv" ]; then
   exit 1
 fi
 
-if [ ! -f "$ROOT_DIR/.env" ]; then
-  echo "No .env found — copying .env.example to .env (add your API keys in Settings UI or .env)."
-  cp "$ROOT_DIR/.env.example" "$ROOT_DIR/.env"
-fi
+# .env is optional — defaults live in config.py and tokens/models are managed in the Settings UI
 
 if [ ! -d "$ROOT_DIR/frontend/node_modules" ]; then
   echo "Installing frontend dependencies..."
@@ -61,32 +58,32 @@ cleanup() {
   trap - INT TERM EXIT
   echo ""
   echo -e "${ORANGE}[aos]${RESET} Shutting down Celery, FastAPI, and Vite..."
-  # Send SIGTERM to the entire process group of this script so piped children stop cleanly
+  # Recursively terminate child processes without needing set -m job control
   pkill -TERM -P $$ 2>/dev/null || true
   for pid in "${PIDS[@]:-}"; do
-    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    pkill -TERM -P "$pid" 2>/dev/null || true
+    kill -TERM "$pid" 2>/dev/null || true
   done
   wait 2>/dev/null || true
   echo -e "${ORANGE}[aos]${RESET} Stopped. (Docker services left running; use 'docker compose down' to stop them.)"
 }
 trap cleanup INT TERM EXIT
 
-# Start each service in its own process group so Ctrl+C cleans up uvicorn/celery/vite subtrees
-set -m
+# Keep everything in the foreground script's process group (no set -m) so macOS
+# never suspends Celery/pytest with SIGTTIN/SIGTTOU.
 PIDS=()
 
-# 3. Start Celery worker
-( "$ROOT_DIR/.venv/bin/celery" -A app.worker.celery_app worker --loglevel=info --pool=solo 2>&1 | prefix_logs "celery" "$AMBER" ) &
+# 3. Start Celery worker (stdin=/dev/null prevents SIGTTIN/SIGTTOU terminal stops under job control)
+( "$ROOT_DIR/.venv/bin/celery" -A app.worker.celery_app worker --loglevel=info --pool=solo < /dev/null 2>&1 | prefix_logs "celery" "$AMBER" ) &
 PIDS+=($!)
 
 # 4. Start FastAPI backend
-( "$ROOT_DIR/.venv/bin/uvicorn" app.main:app --reload --port 8000 2>&1 | prefix_logs "api" "$ORANGE" ) &
+( "$ROOT_DIR/.venv/bin/uvicorn" app.main:app --reload --port 8000 < /dev/null 2>&1 | prefix_logs "api" "$ORANGE" ) &
 PIDS+=($!)
 
 # 5. Start React (Vite) frontend
-( cd "$ROOT_DIR/frontend" && npm run dev 2>&1 | prefix_logs "ui" "$SLATE" ) &
+( cd "$ROOT_DIR/frontend" && npm run dev < /dev/null 2>&1 | prefix_logs "ui" "$SLATE" ) &
 PIDS+=($!)
-set +m
 
 echo ""
 echo -e "${ORANGE}==========================================================${RESET}"

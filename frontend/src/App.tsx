@@ -1,4 +1,11 @@
-import { Brain, GearSix, GitPullRequest, ShieldWarning } from "@phosphor-icons/react";
+import {
+  Brain,
+  GearSix,
+  GitPullRequest,
+  Plus,
+  ShieldWarning,
+  Trash,
+} from "@phosphor-icons/react";
 import { useCallback, useEffect, useState } from "react";
 import { api } from "./api";
 import { EscalationsInbox } from "./components/EscalationsInbox";
@@ -8,6 +15,23 @@ import { TriageConsole } from "./components/TriageConsole";
 import type { Escalation, HealthResponse, RunSummary, SamplePR } from "./types";
 
 type NavTab = "console" | "escalations" | "memory";
+
+function runDotColor(status: string): string {
+  switch (status) {
+    case "completed":
+    case "approved":
+    case "passed":
+      return "bg-[#F97316]";
+    case "awaiting_human":
+    case "pending":
+      return "bg-[#F59E0B]";
+    case "failed":
+    case "rejected":
+      return "bg-[#EF4444]";
+    default:
+      return "bg-[#71717A] animate-pulse";
+  }
+}
 
 export function App() {
   const [activeNav, setActiveNav] = useState<NavTab>("console");
@@ -44,6 +68,7 @@ export function App() {
 
   function handleRunCreated(threadId: string) {
     setSelectedThreadId(threadId);
+    setActiveNav("console");
     refreshData();
   }
 
@@ -52,135 +77,207 @@ export function App() {
     setActiveNav("console");
   }
 
-  return (
-    <div className="min-h-screen bg-[#0C0C0E] text-[#D4D4D8]">
-      {/* Dark Minimal Top Bar */}
-      <header className="sticky top-0 z-20 bg-[#0C0C0E]/90 backdrop-blur-md border-b border-[#26262C]">
-        <div className="max-w-7xl mx-auto px-6 h-16 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-6 min-w-0">
-            <div className="flex items-center gap-2.5 shrink-0">
-              <span className="w-2 h-6 rounded-sm bg-[#F97316]" />
-              <span className="font-serif text-2xl tracking-tight text-[#F5F5F4]">
-                AOS Triage
-              </span>
-              <span className="hidden sm:inline font-mono text-[11px] text-[#8B8B95]">
-                langgraph · celery · hitl
-              </span>
-            </div>
+  function handleNewReview() {
+    setSelectedThreadId(null);
+    setActiveNav("console");
+  }
 
-            <nav className="flex items-center gap-1">
+  async function handleDeleteRun(threadId: string) {
+    if (!window.confirm("Delete this PR review run and its history?")) return;
+    await api.deleteRun(threadId);
+    if (selectedThreadId === threadId) {
+      setSelectedThreadId(null);
+    }
+    refreshData();
+  }
+
+  return (
+    <div className="min-h-screen flex flex-col bg-[#0C0C0E] text-[#D4D4D8]">
+      {/* Minimal Top Navbar: App Name + Settings Icon Only */}
+      <header className="sticky top-0 z-30 h-14 shrink-0 bg-[#0C0C0E]/95 backdrop-blur-md border-b border-[#26262C] px-5 flex items-center justify-between">
+        <button type="button" onClick={handleNewReview} className="flex items-center gap-2.5">
+          <span className="w-2 h-5 rounded-sm bg-[#F97316]" />
+          <span className="font-serif text-2xl tracking-tight text-[#F5F5F4] leading-none">
+            AOS Triage
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSettingsOpen(true)}
+          className="btn-ghost p-2 text-[#D4D4D8] hover:text-[#F5F5F4]"
+          aria-label="Open Settings"
+          title="Settings"
+        >
+          <GearSix weight="bold" className="w-4 h-4 text-[#F97316]" />
+        </button>
+      </header>
+
+      {/* Sidebar + Main Workspace */}
+      <div className="flex-1 flex flex-col md:flex-row min-h-0">
+        {/* Left Sidebar */}
+        <aside className="w-full md:w-64 shrink-0 border-b md:border-b-0 md:border-r border-[#26262C] bg-[#101013] flex flex-col md:sticky md:top-14 md:h-[calc(100vh-3.5rem)]">
+          <div className="p-3 space-y-3">
+            <button
+              type="button"
+              onClick={handleNewReview}
+              className="btn-primary w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs"
+            >
+              <Plus weight="bold" className="w-3.5 h-3.5" />
+              New PR Review
+            </button>
+
+            <nav className="flex md:flex-col gap-1 overflow-x-auto md:overflow-visible">
               <button
                 type="button"
                 onClick={() => setActiveNav("console")}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                className={`inline-flex items-center gap-2.5 px-3 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
                   activeNav === "console"
-                    ? "bg-[#F97316] text-[#0C0C0E] font-semibold"
-                    : "text-[#8B8B95] hover:text-[#F5F5F4] hover:bg-[#1A1A1F]"
+                    ? "bg-[#F97316]/15 text-[#FB923C] border border-[#F97316]/30"
+                    : "text-[#8B8B95] hover:text-[#F5F5F4] hover:bg-[#1A1A1F] border border-transparent"
                 }`}
               >
-                <GitPullRequest weight="bold" className="w-3.5 h-3.5" />
+                <GitPullRequest weight="bold" className="w-4 h-4 shrink-0" />
                 Console
               </button>
+
               <button
                 type="button"
                 onClick={() => setActiveNav("escalations")}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                className={`inline-flex items-center justify-between gap-2 px-3 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
                   activeNav === "escalations"
-                    ? "bg-[#F97316] text-[#0C0C0E] font-semibold"
-                    : "text-[#8B8B95] hover:text-[#F5F5F4] hover:bg-[#1A1A1F]"
+                    ? "bg-[#F97316]/15 text-[#FB923C] border border-[#F97316]/30"
+                    : "text-[#8B8B95] hover:text-[#F5F5F4] hover:bg-[#1A1A1F] border border-transparent"
                 }`}
               >
-                <ShieldWarning weight="bold" className="w-3.5 h-3.5" />
-                Escalations
+                <span className="inline-flex items-center gap-2.5">
+                  <ShieldWarning weight="bold" className="w-4 h-4 shrink-0" />
+                  Escalations
+                </span>
                 {pendingCount > 0 && (
-                  <span
-                    className={`ml-0.5 inline-flex items-center justify-center min-w-[18px] h-[18px] rounded-full text-[10px] font-mono px-1 ${
-                      activeNav === "escalations"
-                        ? "bg-[#0C0C0E]/20 text-[#0C0C0E]"
-                        : "bg-[#F59E0B]/20 text-[#FCD34D]"
-                    }`}
-                  >
+                  <span className="inline-flex items-center justify-center min-w-[18px] h-[18px] rounded-full bg-[#F59E0B]/20 text-[#FCD34D] text-[10px] font-mono px-1">
                     {pendingCount}
                   </span>
                 )}
               </button>
+
               <button
                 type="button"
                 onClick={() => setActiveNav("memory")}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                className={`inline-flex items-center gap-2.5 px-3 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
                   activeNav === "memory"
-                    ? "bg-[#F97316] text-[#0C0C0E] font-semibold"
-                    : "text-[#8B8B95] hover:text-[#F5F5F4] hover:bg-[#1A1A1F]"
+                    ? "bg-[#F97316]/15 text-[#FB923C] border border-[#F97316]/30"
+                    : "text-[#8B8B95] hover:text-[#F5F5F4] hover:bg-[#1A1A1F] border border-transparent"
                 }`}
               >
-                <Brain weight="bold" className="w-3.5 h-3.5" />
+                <Brain weight="bold" className="w-4 h-4 shrink-0" />
                 Memory
               </button>
             </nav>
           </div>
 
-          {/* Service Health Dots + Settings Trigger */}
-          <div className="flex items-center gap-3 font-mono text-[11px] text-[#8B8B95]">
-            <div className="hidden md:flex items-center gap-3">
-              {(
-                [
-                  ["pg", health?.services.postgres],
-                  ["redis", health?.services.redis],
-                  ["chroma", health?.services.chromadb],
-                ] as const
-              ).map(([label, ok]) => (
-                <span key={label} className="inline-flex items-center gap-1.5">
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      ok ? "bg-[#F97316]" : ok === false ? "bg-[#EF4444]" : "bg-[#52525B]"
-                    }`}
-                  />
-                  {label}
-                </span>
-              ))}
-              {health && (
-                <span className="pl-3 border-l border-[#26262C] text-[#FDBA74]">
-                  {health.models.supervisor.split(":")[1]}
-                </span>
-              )}
+          {/* Recent Runs inside Sidebar */}
+          <div className="hidden md:flex flex-col flex-1 min-h-0 border-t border-[#26262C]">
+            <div className="px-4 py-2.5 flex items-center justify-between">
+              <span className="text-[10px] font-semibold uppercase tracking-[0.07em] text-[#71717A]">
+                Recent Runs
+              </span>
+              <span className="font-mono text-[10px] text-[#71717A]">{runs.length}</span>
             </div>
-            <button
-              type="button"
-              onClick={() => setSettingsOpen(true)}
-              className="btn-ghost inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-sans font-medium"
-              aria-label="Open Settings"
-            >
-              <GearSix weight="bold" className="w-3.5 h-3.5 text-[#F97316]" />
-              <span className="hidden sm:inline">Settings</span>
-            </button>
-          </div>
-        </div>
-      </header>
 
-      {/* Main Content */}
-      <main className="max-w-7xl mx-auto px-6 py-8">
-        {activeNav === "console" && (
-          <TriageConsole
-            runs={runs}
-            samples={samples}
-            selectedThreadId={selectedThreadId}
-            onSelectThread={setSelectedThreadId}
-            onRunCreated={handleRunCreated}
-            onStateChanged={refreshData}
-          />
-        )}
-        {activeNav === "escalations" && (
-          <EscalationsInbox
-            escalations={escalations}
-            onResolved={refreshData}
-            onOpenRun={handleOpenRun}
-          />
-        )}
-        {activeNav === "memory" && <MemoryExplorer />}
-      </main>
+            {runs.length === 0 ? (
+              <p className="px-4 py-6 text-[11px] text-[#71717A]">
+                No runs yet. Click New PR Review to start.
+              </p>
+            ) : (
+              <div className="flex-1 overflow-y-auto px-2 pb-3 space-y-0.5">
+                {runs.map((run) => {
+                  const active = activeNav === "console" && run.thread_id === selectedThreadId;
+                  return (
+                    <div
+                      key={run.thread_id}
+                      className={`group relative flex items-center rounded-md transition-colors ${
+                        active
+                          ? "bg-[#1A1A1F] border border-[#F97316]/35"
+                          : "hover:bg-[#16161B] border border-transparent"
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleOpenRun(run.thread_id)}
+                        className="flex-1 min-w-0 text-left px-2.5 py-2 pr-8"
+                      >
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${runDotColor(run.status)}`}
+                          />
+                          <span className="text-xs text-[#F5F5F4] truncate font-medium">
+                            {run.pr_title}
+                          </span>
+                        </div>
+                        <div className="mt-1 pl-3.5 flex items-center justify-between gap-2 text-[10px] font-mono text-[#71717A]">
+                          <span className="truncate">
+                            {run.repo_full_name && run.pr_number
+                              ? `${run.repo_full_name.split("/")[1]}#${run.pr_number}`
+                              : run.thread_id}
+                          </span>
+                          <span className="shrink-0">
+                            {run.pending_escalations > 0
+                              ? "action"
+                              : new Date(run.created_at).toLocaleTimeString([], {
+                                  hour: "2-digit",
+                                  minute: "2-digit",
+                                })}
+                          </span>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeleteRun(run.thread_id);
+                        }}
+                        className="absolute right-1.5 p-1 rounded text-[#71717A] opacity-0 group-hover:opacity-100 hover:text-[#FCA5A5] hover:bg-[#EF4444]/10 transition-all"
+                        aria-label={`Delete run ${run.thread_id}`}
+                        title="Delete run"
+                      >
+                        <Trash weight="regular" className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </aside>
+
+        {/* Main Workspace */}
+        <main className="flex-1 min-w-0 px-5 sm:px-8 py-6 max-w-6xl w-full mx-auto">
+          {activeNav === "console" && (
+            <TriageConsole
+              runs={runs}
+              samples={samples}
+              selectedThreadId={selectedThreadId}
+              onSelectThread={setSelectedThreadId}
+              onRunCreated={handleRunCreated}
+              onStateChanged={refreshData}
+              onDeleteRun={handleDeleteRun}
+            />
+          )}
+          {activeNav === "escalations" && (
+            <EscalationsInbox
+              escalations={escalations}
+              onResolved={refreshData}
+              onOpenRun={handleOpenRun}
+            />
+          )}
+          {activeNav === "memory" && <MemoryExplorer />}
+        </main>
+      </div>
 
       <SettingsModal
         open={settingsOpen}
+        health={health}
         onClose={() => setSettingsOpen(false)}
         onSaved={refreshData}
       />

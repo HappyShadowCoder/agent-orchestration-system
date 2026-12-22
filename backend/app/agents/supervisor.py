@@ -1,5 +1,6 @@
+import json
 import logging
-from typing import Literal
+from typing import Any, Literal
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.types import interrupt
@@ -9,9 +10,89 @@ from app.agents.state import AgentState, WorkerRoute
 from app.runtime_settings import get_effective_settings as get_settings
 from app.db.chroma import store_episodic_memory
 from app.db.postgres import EscalationRequest, PRRun, SessionLocal
-from app.llm import get_supervisor_llm
+from app.llm import get_supervisor_llm, get_worker_llm
 
 logger = logging.getLogger(__name__)
+
+
+class FileSummarySchema(BaseModel):
+    path: str = Field(description="Relative file path from the PR diff.")
+    summary: str = Field(description="One plain-English sentence explaining what changed in this file.")
+
+
+class ReviewOverviewSchema(BaseModel):
+    """Plain-English, CodeRabbit-style AI walkthrough generated from the actual PR diff."""
+
+    verdict: Literal["looks_good", "suggestions", "action_required", "needs_decision"] = Field(
+        description="Overall merge readiness verdict."
+    )
+    review_effort: int = Field(
+        ge=1,
+        le=5,
+        description="Estimated human review effort: 1=trivial, 2=easy, 3=moderate, 4=complex, 5=very complex.",
+    )
+    merge_risk: Literal["minimal", "low", "medium", "high", "critical"] = Field(
+        description="Overall risk of merging this PR as-is."
+    )
+    what_changed: str = Field(
+        description="1-2 plain-English sentences explaining what this specific PR diff actually does."
+    )
+    headline: str = Field(
+        description="1 crisp takeaway tailored to this PR explaining the main risk or outcome."
+    )
+    key_risks: list[str] = Field(
+        default_factory=list,
+        description="Up to 4 short plain-English bullets explaining real impacts (empty if none).",
+    )
+    file_summaries: list[FileSummarySchema] = Field(
+        default_factory=list,
+        description="One concise plain-English summary entry for each file modified in the diff.",
+    )
+    next_step: str = Field(
+        description="1 concrete recommended action before merging."
+    )
+
+
+def generate_review_overview(
+    pr_title: str,
+    diff_text: str,
+    security_findings: list[dict[str, Any]],
+    style_findings: list[dict[str, Any]],
+    test_results: dict[str, Any] | None = None,
+    human_decision: str | None = None,
+    human_feedback: str | None = None,
+) -> dict[str, Any]:
+    """Generate a tailored plain-English Walkthrough directly from the PR diff and findings."""
+    llm = get_worker_llm().with_structured_output(ReviewOverviewSchema)
+    payload = {
+        "pr_title": pr_title,
+        "security_findings": security_findings[:10],
+        "style_findings": style_findings[:10],
+        "test_status": (test_results or {}).get("status", "not_run"),
+        "human_decision": human_decision,
+        "human_feedback": human_feedback,
+    }
+    overview: ReviewOverviewSchema = llm.invoke(
+        [
+            SystemMessage(
+                content=(
+                    "You write crisp, plain-English PR review walkthroughs for engineers and team leads. "
+                    "Avoid internal jargon (never mention rule IDs like SEC-003, LangGraph, Celery, "
+                    "ChromaDB, or interrupt()). Read the actual diff carefully so `what_changed` and "
+                    "`file_summaries` accurately describe every changed file—even if there are no findings. "
+                    "Rate `review_effort` (1-5) and `merge_risk` (minimal/low/medium/high/critical) honestly. "
+                    "Keep every field short, specific, and genuinely useful for deciding whether to merge."
+                )
+            ),
+            HumanMessage(
+                content=(
+                    f"Findings & Context:\n{json.dumps(payload, default=str)}\n\n"
+                    f"PR Diff:\n{diff_text[:6000]}"
+                )
+            ),
+        ]
+    )
+    return overview.model_dump()
 
 
 class SupervisorDecision(BaseModel):
@@ -132,6 +213,20 @@ def supervisor_node(state: AgentState) -> dict:
     if decision.next_worker == "FINISH":
         final_text = decision.final_summary or decision.reasoning
         updates["final_summary"] = final_text
+        # Generate a real AI plain-English Review Overview from the actual diff + findings
+        try:
+            updates["review_overview"] = generate_review_overview(
+                pr_title=state["pr_title"],
+                diff_text=state["diff_text"],
+                security_findings=state.get("security_findings") or [],
+                style_findings=state.get("style_findings") or [],
+                test_results=state.get("test_results"),
+                human_decision=state.get("human_decision"),
+                human_feedback=state.get("human_feedback"),
+            )
+        except Exception as exc:
+            logger.warning("Failed to generate AI review overview for %s: %s", state["thread_id"], exc)
+
         # Store completed review summary in ChromaDB episodic memory for future PRs.
         # Guard so a transient vector-store error never drops the finished review.
         try:

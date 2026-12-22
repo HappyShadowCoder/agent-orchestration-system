@@ -13,11 +13,12 @@ import {
 } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { AppSettingsResponse, TokenTestResult } from "../types";
+import type { AppSettingsResponse, HealthResponse, TokenTestResult } from "../types";
 import { StatusBadge } from "./StatusBadge";
 
 interface SettingsModalProps {
   open: boolean;
+  health: HealthResponse | null;
   onClose: () => void;
   onSaved: () => void;
 }
@@ -25,7 +26,7 @@ interface SettingsModalProps {
 type ModalTab = "tokens" | "models" | "guardrails";
 type Provider = "openai" | "anthropic";
 
-export function SettingsModal({ open, onClose, onSaved }: SettingsModalProps) {
+export function SettingsModal({ open, health, onClose, onSaved }: SettingsModalProps) {
   const [tab, setTab] = useState<ModalTab>("tokens");
   const [data, setData] = useState<AppSettingsResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -244,6 +245,24 @@ export function SettingsModal({ open, onClose, onSaved }: SettingsModalProps) {
     },
   ];
 
+  function applyRecommendedModels() {
+    const hasAnthropic = !!data?.tokens.anthropic_api_key.configured;
+    if (hasAnthropic) {
+      setSupProvider("anthropic");
+      setSupModel("claude-sonnet-4-20250514");
+      setWrkProvider("anthropic");
+      setWrkModel("claude-sonnet-4-20250514");
+    } else {
+      setSupProvider("openai");
+      setSupModel("gpt-4o");
+      setWrkProvider("openai");
+      setWrkModel("gpt-4o");
+    }
+    setFbProvider("openai");
+    setFbModel("gpt-4o");
+    setEmbModel("text-embedding-3-small");
+  }
+
   function renderModelPicker(
     label: string,
     description: string,
@@ -253,6 +272,7 @@ export function SettingsModal({ open, onClose, onSaved }: SettingsModalProps) {
     onModel: (m: string) => void
   ) {
     const options = data?.catalog[provider] ?? [];
+    const meta = data?.model_meta?.[model];
     const listId = `model-options-${label.replace(/\s+/g, "-").toLowerCase()}`;
     return (
       <div className="rounded-lg border border-[#26262C] bg-[#1A1A1F] p-4 space-y-3">
@@ -291,23 +311,52 @@ export function SettingsModal({ open, onClose, onSaved }: SettingsModalProps) {
               ))}
             </datalist>
             <div className="mt-2 flex flex-wrap gap-1.5">
-              {options.map((opt) => (
-                <button
-                  key={opt}
-                  type="button"
-                  onClick={() => onModel(opt)}
-                  className={`px-2 py-0.5 rounded font-mono text-[10px] border transition-colors ${
-                    model === opt
-                      ? "bg-[#F97316]/15 border-[#F97316]/45 text-[#FB923C]"
-                      : "bg-[#0C0C0E] border-[#26262C] text-[#8B8B95] hover:text-[#F5F5F4]"
-                  }`}
-                >
-                  {opt}
-                </button>
-              ))}
+              {options.map((opt) => {
+                const isRec = data?.model_meta?.[opt]?.tier === "Recommended";
+                return (
+                  <button
+                    key={opt}
+                    type="button"
+                    onClick={() => onModel(opt)}
+                    className={`px-2 py-0.5 rounded font-mono text-[10px] border transition-colors ${
+                      model === opt
+                        ? "bg-[#F97316]/15 border-[#F97316]/45 text-[#FB923C]"
+                        : "bg-[#0C0C0E] border-[#26262C] text-[#8B8B95] hover:text-[#F5F5F4]"
+                    }`}
+                  >
+                    {opt}
+                    {isRec ? " ★" : ""}
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>
+
+        {/* What to expect for the selected model */}
+        {meta && (
+          <div className="rounded-md border border-[#26262C] bg-[#0C0C0E] px-3 py-2 flex items-start justify-between gap-3 text-[11px]">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 mb-0.5 flex-wrap">
+                <span
+                  className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium uppercase tracking-[0.05em] ${
+                    meta.tier === "Recommended"
+                      ? "bg-[#F97316]/15 text-[#FB923C] border border-[#F97316]/35"
+                      : meta.tier.includes("Budget") || meta.tier.includes("Ultra")
+                        ? "bg-[#F59E0B]/15 text-[#FCD34D] border border-[#F59E0B]/30"
+                        : "bg-[#27272A] text-[#D4D4D8] border border-[#3F3F46]"
+                  }`}
+                >
+                  {meta.tier}
+                </span>
+                <span className="font-mono text-[10px] text-[#8B8B95]">
+                  Speed: {meta.speed} · Cost: {meta.cost}
+                </span>
+              </div>
+              <p className="text-[#D4D4D8] leading-snug">{meta.expect}</p>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -327,7 +376,7 @@ export function SettingsModal({ open, onClose, onSaved }: SettingsModalProps) {
         {/* Header */}
         <div className="px-6 py-4 border-b border-[#26262C] flex items-center justify-between gap-4">
           <div>
-            <h2 className="font-serif text-2xl tracking-tight text-[#F5F5F4]">Settings</h2>
+            <h2 className="text-xl font-semibold tracking-[-0.025em] text-[#F4F4F5]">Settings</h2>
             <p className="text-xs text-[#8B8B95]">
               Manage API tokens, validate connections, and choose AI models at runtime.
             </p>
@@ -369,6 +418,31 @@ export function SettingsModal({ open, onClose, onSaved }: SettingsModalProps) {
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto px-6 py-5 space-y-4">
+          {/* Connected Services Status */}
+          <div className="rounded-lg border border-[#26262C] bg-[#0C0C0E] px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
+            <span className="text-[11px] uppercase tracking-[0.06em] text-[#8B8B95]">
+              Service Status
+            </span>
+            <div className="flex items-center gap-4 font-mono text-xs">
+              {(
+                [
+                  ["PostgreSQL", health?.services.postgres],
+                  ["Redis", health?.services.redis],
+                  ["ChromaDB", health?.services.chromadb],
+                ] as const
+              ).map(([label, ok]) => (
+                <span key={label} className="inline-flex items-center gap-2 text-[#D4D4D8]">
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      ok ? "bg-[#22C55E]" : ok === false ? "bg-[#EF4444]" : "bg-[#52525B]"
+                    }`}
+                  />
+                  {label}
+                </span>
+              ))}
+            </div>
+          </div>
+
           {loading || !data ? (
             <p className="text-xs text-[#8B8B95] py-8 text-center">Loading settings...</p>
           ) : tab === "tokens" ? (
@@ -497,6 +571,23 @@ export function SettingsModal({ open, onClose, onSaved }: SettingsModalProps) {
             </div>
           ) : tab === "models" ? (
             <div className="space-y-4">
+              <div className="rounded-lg border border-[#F97316]/30 bg-[#F97316]/10 px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
+                <div className="text-xs">
+                  <p className="font-medium text-[#F5F5F4]">Recommended for real PR reviews</p>
+                  <p className="text-[#D4D4D8] mt-0.5">
+                    Use <code className="text-[#FDBA74]">gpt-4o</code> or{" "}
+                    <code className="text-[#FDBA74]">claude-sonnet-4-20250514</code> for Workers to
+                    catch subtle security flaws (IDOR, auth bypass, timing attacks) with fewer false positives.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={applyRecommendedModels}
+                  className="btn-primary px-3 py-1.5 text-xs shrink-0"
+                >
+                  Apply Recommended
+                </button>
+              </div>
               {renderModelPicker(
                 "Supervisor Agent",
                 "Handles worker delegation, HITL escalation routing, and final triage summary.",
@@ -539,6 +630,14 @@ export function SettingsModal({ open, onClose, onSaved }: SettingsModalProps) {
                     </option>
                   ))}
                 </select>
+                {data.model_meta?.[embModel] && (
+                  <p className="text-[11px] text-[#8B8B95]">
+                    <span className="text-[#FDBA74] font-medium">
+                      {data.model_meta[embModel].tier} · {data.model_meta[embModel].cost}
+                    </span>{" "}
+                    — {data.model_meta[embModel].expect}
+                  </p>
+                )}
               </div>
             </div>
           ) : (

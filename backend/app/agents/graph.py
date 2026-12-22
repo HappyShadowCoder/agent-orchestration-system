@@ -89,4 +89,5 @@ def make_initial_state(thread_id: str, pr_title: str, diff_text: str) -> dict[st
         "human_decision": None,
         "human_feedback": None,
         "final_summary": None,
+        "review_overview": None,
     }

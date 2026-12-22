@@ -34,6 +34,8 @@ class PRRun(Base):
     # Status lifecycle: queued -> running -> awaiting_human (if HITL) -> completed / failed
     status: Mapped[str] = mapped_column(String(32), default="queued", index=True)
     final_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # JSON-encoded AI-generated plain-English Review Overview (verdict, what_changed, headline, key_risks, next_step)
+    review_overview_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Optional GitHub PR metadata (populated by /runs/from-github or /webhooks/github)
     repo_full_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     pr_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -103,6 +105,28 @@ class AppSetting(Base):
     )
 
 
+class DismissedFinding(Base):
+    """Tracks findings marked as false positives / intentionally accepted by maintainers.
+
+    Paired with a ChromaDB episodic memory entry so future agent reviews stop repeating them.
+    """
+
+    __tablename__ = "dismissed_findings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    thread_id: Mapped[str] = mapped_column(String(64), index=True)
+    repo_full_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    finding_kind: Mapped[str] = mapped_column(String(32))  # "security" or "style"
+    fingerprint: Mapped[str] = mapped_column(String(255), index=True)
+    rule_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    message: Mapped[str] = mapped_column(Text)
+    snippet: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
+    )
+
+
 def get_db() -> Generator[Session, None, None]:
     """FastAPI dependency that yields a SQLAlchemy session and closes it safely."""
     db = SessionLocal()
@@ -143,5 +167,6 @@ def init_db() -> None:
         conn.execute(text("ALTER TABLE pr_runs ADD COLUMN IF NOT EXISTS pr_number INTEGER"))
         conn.execute(text("ALTER TABLE pr_runs ADD COLUMN IF NOT EXISTS github_url VARCHAR(500)"))
         conn.execute(text("ALTER TABLE pr_runs ADD COLUMN IF NOT EXISTS github_comment_url VARCHAR(500)"))
+        conn.execute(text("ALTER TABLE pr_runs ADD COLUMN IF NOT EXISTS review_overview_json TEXT"))
     checkpointer = get_checkpointer()
     checkpointer.setup()

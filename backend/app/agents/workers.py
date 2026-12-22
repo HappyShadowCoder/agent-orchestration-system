@@ -11,6 +11,7 @@ from app.agents.tools import (
     run_sandboxed_pytest,
     scan_diff_for_secrets_and_vulns,
 )
+from app.db.chroma import query_episodic_memory
 from app.runtime_settings import get_effective_settings as get_settings
 from app.llm import get_worker_llm
 
@@ -20,6 +21,18 @@ class SecurityFindingSchema(BaseModel):
     severity: Literal["critical", "high", "medium", "low"]
     message: str
     recommendation: str
+    file_path: str | None = Field(
+        default=None,
+        description="Relative file path from the diff header where this issue appears, if visible.",
+    )
+    snippet: str | None = Field(
+        default=None,
+        description="Exact single line copied verbatim from an added ('+') line in the diff.",
+    )
+    suggested_fix: str | None = Field(
+        default=None,
+        description="Optional replacement code line(s) with no markdown fences, suitable for a GitHub suggestion block.",
+    )
 
 
 class SecurityAssessment(BaseModel):
@@ -32,6 +45,18 @@ class StyleFindingSchema(BaseModel):
     severity: Literal["high", "medium", "low"]
     message: str
     suggestion: str
+    file_path: str | None = Field(
+        default=None,
+        description="Relative file path from the diff header where this note applies, if visible.",
+    )
+    snippet: str | None = Field(
+        default=None,
+        description="Exact single line copied verbatim from an added ('+') line in the diff.",
+    )
+    suggested_fix: str | None = Field(
+        default=None,
+        description="Optional replacement code line(s) with no markdown fences, suitable for a GitHub suggestion block.",
+    )
 
 
 class StyleReview(BaseModel):
@@ -51,28 +76,67 @@ def security_node(state: AgentState) -> dict:
         input_summary=f"PR: {state['pr_title']} ({len(diff_text)} chars)",
         output_summary=f"Found {len(static_findings)} static issue(s)",
     )
+    # Retrieve past review lessons / false-positive dismissals from ChromaDB
+    past_lessons: list[dict] = []
+    try:
+        past_lessons = query_episodic_memory(f"{state['pr_title']}\n{diff_text[:800]}", k=3)
+    except Exception:
+        pass
+
     llm = get_worker_llm().with_structured_output(SecurityAssessment)
     assessment: SecurityAssessment = llm.invoke(
         [
             SystemMessage(
                 content=(
-                    "You are a senior application security engineer reviewing a PR diff. "
-                    "Static regex checks already found the issues listed below. "
-                    "Identify any additional security risks (auth bypass, injection, unsafe deps, "
-                    "path traversal). Do not duplicate static findings."
+                    "You are a senior application security engineer reviewing a PR diff.\n"
+                    "Static checks already found the items below—do NOT duplicate them.\n"
+                    "Explicitly check for:\n"
+                    "- IDOR / broken object-level authorization (fetching a record by ID without verifying ownership against `current_user`).\n"
+                    "- Missing webhook HMAC signature verification on `/webhooks/*` endpoints.\n"
+                    "- Unsafe deserialization (`yaml.load`, `pickle`), path traversal, SSRF, or logging secrets.\n"
+                    "- Timing attacks on token/signature comparisons (`==` instead of `hmac.compare_digest`).\n"
+                    "Severity calibration: SQLi, RCE (`yaml.load`/`eval`/`shell=True`), hardcoded secrets, and path traversal are ALWAYS `critical`. "
+                    "IDOR, missing webhook signature verification, and secret logging are `high` or `critical`.\n"
+                    "Anti-false-positive rule: NEVER flag pure display string formatting (like `f\"{code.upper()}: -${amount:.2f}\"`) as code injection.\n"
+                    "Respect any past FALSE POSITIVE corrections listed below. Copy the exact added line verbatim into `snippet` "
+                    "and include `file_path` and a concise `suggested_fix` when a direct replacement line makes sense."
                 )
             ),
             HumanMessage(
                 content=(
                     f"PR Title: {state['pr_title']}\n"
-                    f"Static Findings: {json.dumps(static_findings)}\n\n"
+                    f"Static Findings: {json.dumps(static_findings)}\n"
+                    f"Past Lessons / False Positives: {json.dumps(past_lessons)}\n\n"
                     f"Diff:\n{diff_text[:6000]}"
                 )
             ),
         ]
     )
 
-    all_findings = static_findings + [f.model_dump() for f in assessment.findings]
+    # Deduplicate LLM findings that overlap an existing static finding on the same line/snippet,
+    # enriching the static finding with the LLM's recommendation & suggested_fix.
+    merged_findings: list[dict] = [dict(f) for f in static_findings]
+    for llm_f in assessment.findings:
+        candidate = llm_f.model_dump()
+        cand_snip = (candidate.get("snippet") or "").strip()
+        duplicate = None
+        if cand_snip:
+            for existing in merged_findings:
+                ex_snip = (existing.get("snippet") or "").strip()
+                if ex_snip and (ex_snip == cand_snip or ex_snip in cand_snip or cand_snip in ex_snip):
+                    duplicate = existing
+                    break
+        if duplicate:
+            if not duplicate.get("suggested_fix") and candidate.get("suggested_fix"):
+                duplicate["suggested_fix"] = candidate["suggested_fix"]
+            if not duplicate.get("recommendation") and candidate.get("recommendation"):
+                duplicate["recommendation"] = candidate["recommendation"]
+            if not duplicate.get("file_path") and candidate.get("file_path"):
+                duplicate["file_path"] = candidate["file_path"]
+        else:
+            merged_findings.append(candidate)
+
+    all_findings = merged_findings
     critical_findings = [f for f in all_findings if f.get("severity") == "critical"]
 
     updates: dict = {
@@ -127,8 +191,15 @@ def performance_style_node(state: AgentState) -> dict:
         [
             SystemMessage(
                 content=(
-                    "You are a staff software engineer reviewing a PR diff for performance "
-                    "and code style against the repository guidelines provided. Be concise and practical."
+                    "You are a staff software engineer reviewing a PR diff for performance, correctness, and style "
+                    "against the repository guidelines provided.\n"
+                    "Explicitly check for:\n"
+                    "- N+1 database queries inside `for` loops (e.g., `db.query(...)` inside a loop over orders/users).\n"
+                    "- Blocking synchronous I/O (`requests.get`, `time.sleep`, `open()`) ONLY inside `async def` functions (do NOT flag normal sync `def` functions).\n"
+                    "- Missing bounds validation on numeric inputs (e.g., discounts/percentages allowing negative or >100 values).\n"
+                    "- Broad `except Exception:` blocks that silently swallow errors.\n"
+                    "- Missing type annotations ONLY after carefully checking whether parameter types and `-> ReturnType` are actually absent (do NOT claim a function lacks a return annotation if `->` is already present).\n"
+                    "Copy the exact added line verbatim into `snippet` and include `file_path` and a concise `suggested_fix` when applicable."
                 )
             ),
             HumanMessage(

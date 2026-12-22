@@ -48,3 +48,4 @@ class AgentState(TypedDict):
 
     # --- Final Output ---
     final_summary: str | None
+    review_overview: dict[str, Any] | None

@@ -11,13 +11,15 @@ import redis.asyncio as aioredis
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from sqlalchemy import desc, func, text
+from sqlalchemy import desc, func, text, update
 from sqlalchemy.orm import Session
 
 from app.agents.graph import get_graph
+from app.agents.supervisor import generate_review_overview
 from app.config import get_settings
 from app.db.chroma import (
     add_guideline,
+    delete_episodic_memory,
     delete_guideline,
     get_chroma_client,
     list_episodic_memories,
@@ -25,13 +27,22 @@ from app.db.chroma import (
     query_episodic_memory,
     query_guidelines,
     seed_default_guidelines,
+    store_episodic_memory,
 )
-from app.db.postgres import EscalationRequest, PRRun, ToolAuditLog, get_db, init_db
+from app.db.postgres import (
+    DismissedFinding,
+    EscalationRequest,
+    PRRun,
+    ToolAuditLog,
+    get_db,
+    init_db,
+)
 from app.github import (
     fetch_github_pr,
     format_pr_comment_markdown,
+    map_findings_to_inline_comments,
     parse_github_pr_url,
-    post_github_pr_comment,
+    post_github_pr_review,
     verify_webhook_signature,
 )
 from app.runtime_settings import (
@@ -47,6 +58,8 @@ from app.schemas import (
     CreateRunFromGitHubRequest,
     CreateRunRequest,
     CreateRunResponse,
+    DismissedFindingResponse,
+    DismissFindingRequest,
     EscalationResponse,
     ResolveEscalationRequest,
     ResolveEscalationResponse,
@@ -56,7 +69,7 @@ from app.schemas import (
     TestTokenRequest,
     UpdateSettingsRequest,
 )
-from app.worker.events import channel_name, get_run_history
+from app.worker.events import channel_name, get_redis_client, get_run_history, history_key
 from app.worker.tasks import resume_pr_triage_task, run_pr_triage_task
 
 logger = logging.getLogger(__name__)
@@ -83,13 +96,13 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+_ALLOWED_ORIGINS = [
+    origin.strip() for origin in settings.cors_origins.split(",") if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:3000",
-    ],
+    allow_origins=_ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -259,10 +272,17 @@ async def github_webhook(
 ) -> dict[str, Any]:
     """Receive GitHub pull_request webhooks and trigger autonomous triage."""
     raw_body = await request.body()
+    eff = get_effective_settings()
     if not verify_webhook_signature(
-        raw_body, x_hub_signature_256, get_effective_settings().github_webhook_secret
+        raw_body,
+        x_hub_signature_256,
+        eff.github_webhook_secret,
+        allow_unsigned=eff.allow_unsigned_webhooks,
     ):
-        raise HTTPException(status_code=401, detail="Invalid GitHub webhook signature.")
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing GitHub webhook signature. Configure GITHUB_WEBHOOK_SECRET in Settings.",
+        )
 
     if x_github_event == "ping":
         return {"status": "pong"}
@@ -270,7 +290,11 @@ async def github_webhook(
     if x_github_event != "pull_request":
         return {"status": "ignored", "event": x_github_event}
 
-    payload = json.loads(raw_body.decode("utf-8"))
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Malformed webhook JSON payload.") from exc
+
     action = payload.get("action")
     if action not in {"opened", "synchronize", "reopened"}:
         return {"status": "ignored", "action": action}
@@ -282,7 +306,15 @@ async def github_webhook(
         raise HTTPException(status_code=400, detail="Missing repository or pull_request metadata.")
 
     owner, repo = repo_full_name.split("/", 1)
-    pr_data = fetch_github_pr(owner, repo, int(pr_number))
+    try:
+        pr_data = fetch_github_pr(owner, repo, int(pr_number))
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=exc.response.status_code,
+            detail=f"GitHub API error fetching PR #{pr_number}: {exc.response.text[:300]}",
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to fetch GitHub PR: {exc}") from exc
 
     thread_id = f"pr-{uuid.uuid4().hex[:12]}"
     pr_run = PRRun(
@@ -308,26 +340,72 @@ async def github_webhook(
     }
 
 
+@app.post("/runs/{thread_id}/generate-overview")
+def generate_run_overview(thread_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Generate and persist a real AI plain-English Review Overview for any run (including past runs)."""
+    pr_run = db.query(PRRun).filter(PRRun.thread_id == thread_id).first()
+    if not pr_run:
+        raise HTTPException(status_code=404, detail=f"Run '{thread_id}' not found.")
+
+    security_findings: list[dict[str, Any]] = []
+    style_findings: list[dict[str, Any]] = []
+    test_results: dict[str, Any] | None = None
+    human_decision: str | None = None
+    human_feedback: str | None = None
+    try:
+        snapshot = get_graph().get_state({"configurable": {"thread_id": thread_id}})
+        values = snapshot.values or {}
+        security_findings = values.get("security_findings") or []
+        style_findings = values.get("style_findings") or []
+        test_results = values.get("test_results")
+        human_decision = values.get("human_decision")
+        human_feedback = values.get("human_feedback")
+    except Exception as exc:
+        logger.warning("Could not load checkpoint for overview %s: %s", thread_id, exc)
+
+    overview = generate_review_overview(
+        pr_title=pr_run.pr_title,
+        diff_text=pr_run.diff_text,
+        security_findings=security_findings,
+        style_findings=style_findings,
+        test_results=test_results,
+        human_decision=human_decision,
+        human_feedback=human_feedback,
+    )
+    pr_run.review_overview_json = json.dumps(overview)
+    db.commit()
+    return {"thread_id": thread_id, "review_overview": overview}
+
+
 @app.post("/runs/{thread_id}/post-github-comment")
 def post_run_github_comment(thread_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
-    """Post the completed triage review summary as a comment on the linked GitHub PR."""
+    """Post an inline GitHub PR Review (with suggestion blocks) + summary comment."""
     pr_run = db.query(PRRun).filter(PRRun.thread_id == thread_id).first()
     if not pr_run:
         raise HTTPException(status_code=404, detail=f"Run '{thread_id}' not found.")
     if not pr_run.repo_full_name or not pr_run.pr_number:
         raise HTTPException(status_code=400, detail="This run is not linked to a GitHub PR.")
 
-    security_count = 0
-    style_count = 0
+    security_findings: list[dict[str, Any]] = []
+    style_findings: list[dict[str, Any]] = []
     test_status = None
     human_decision = None
+    review_overview: dict[str, Any] | None = None
+    if pr_run.review_overview_json:
+        try:
+            review_overview = json.loads(pr_run.review_overview_json)
+        except json.JSONDecodeError:
+            pass
+
     try:
         snapshot = get_graph().get_state({"configurable": {"thread_id": thread_id}})
         values = snapshot.values or {}
-        security_count = len(values.get("security_findings") or [])
-        style_count = len(values.get("style_findings") or [])
+        security_findings = values.get("security_findings") or []
+        style_findings = values.get("style_findings") or []
         test_status = (values.get("test_results") or {}).get("status")
         human_decision = values.get("human_decision")
+        if not review_overview:
+            review_overview = values.get("review_overview")
     except Exception:
         pass
 
@@ -335,25 +413,40 @@ def post_run_github_comment(thread_id: str, db: Session = Depends(get_db)) -> di
         pr_title=pr_run.pr_title,
         status=pr_run.status,
         final_summary=pr_run.final_summary,
-        security_count=security_count,
-        style_count=style_count,
+        security_count=len(security_findings),
+        style_count=len(style_findings),
         test_status=test_status,
         human_decision=human_decision,
+        review_overview=review_overview,
     )
 
+    inline_comments = map_findings_to_inline_comments(
+        diff_text=pr_run.diff_text,
+        security_findings=security_findings,
+        style_findings=style_findings,
+    )
+    has_critical = any(f.get("severity") == "critical" for f in security_findings)
+    request_changes = has_critical and human_decision != "rejected"
+
     try:
-        comment_url = post_github_pr_comment(pr_run.repo_full_name, pr_run.pr_number, markdown)
+        result = post_github_pr_review(
+            repo_full_name=pr_run.repo_full_name,
+            pr_number=pr_run.pr_number,
+            body=markdown,
+            inline_comments=inline_comments,
+            request_changes=request_changes,
+        )
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except httpx.HTTPStatusError as exc:
         raise HTTPException(
             status_code=exc.response.status_code,
-            detail=f"GitHub API error posting comment: {exc.response.text[:300]}",
+            detail=f"GitHub API error posting review: {exc.response.text[:300]}",
         ) from exc
 
-    pr_run.github_comment_url = comment_url
+    pr_run.github_comment_url = result["comment_url"]
     db.commit()
-    return {"comment_url": comment_url, "thread_id": thread_id}
+    return {**result, "thread_id": thread_id}
 
 
 @app.get("/runs", response_model=list[RunSummaryResponse])
@@ -392,6 +485,38 @@ def list_runs(
     ]
 
 
+@app.delete("/runs/{thread_id}", status_code=204)
+def delete_run(thread_id: str, db: Session = Depends(get_db)) -> None:
+    """Delete a PR review run and clean up related logs, escalations, checkpoints, and Redis history."""
+    pr_run = db.query(PRRun).filter(PRRun.thread_id == thread_id).first()
+    if not pr_run:
+        raise HTTPException(status_code=404, detail=f"Run '{thread_id}' not found.")
+
+    db.query(ToolAuditLog).filter(ToolAuditLog.thread_id == thread_id).delete()
+    db.query(DismissedFinding).filter(DismissedFinding.thread_id == thread_id).delete()
+    db.query(EscalationRequest).filter(EscalationRequest.thread_id == thread_id).delete()
+    db.delete(pr_run)
+    db.commit()
+
+    # Best-effort cleanup of LangGraph checkpoint rows, Redis replay history, and episodic summary
+    for table in ("checkpoint_writes", "checkpoint_blobs", "checkpoints"):
+        try:
+            db.execute(text(f"DELETE FROM {table} WHERE thread_id = :tid"), {"tid": thread_id})
+            db.commit()
+        except Exception:
+            db.rollback()
+
+    try:
+        get_redis_client().delete(history_key(thread_id))
+    except Exception as exc:
+        logger.warning("Could not delete Redis history for %s: %s", thread_id, exc)
+
+    try:
+        delete_episodic_memory(f"run-{thread_id}")
+    except Exception as exc:
+        logger.warning("Could not delete ChromaDB memory for %s: %s", thread_id, exc)
+
+
 @app.get("/runs/{thread_id}", response_model=RunDetailResponse)
 def get_run_detail(thread_id: str, db: Session = Depends(get_db)) -> RunDetailResponse:
     """Return full state, specialist findings, tool audit logs, escalations, and event history."""
@@ -411,6 +536,12 @@ def get_run_detail(thread_id: str, db: Session = Depends(get_db)) -> RunDetailRe
         .order_by(EscalationRequest.created_at.desc())
         .all()
     )
+    dismissed = (
+        db.query(DismissedFinding)
+        .filter(DismissedFinding.thread_id == thread_id)
+        .order_by(DismissedFinding.created_at.desc())
+        .all()
+    )
 
     # Pull structured specialist outputs from LangGraph's durable PostgresSaver checkpoint
     security_findings: list[dict[str, Any]] = []
@@ -418,6 +549,12 @@ def get_run_detail(thread_id: str, db: Session = Depends(get_db)) -> RunDetailRe
     test_results: dict[str, Any] | None = None
     human_decision: str | None = None
     human_feedback: str | None = None
+    review_overview: dict[str, Any] | None = None
+    if pr_run.review_overview_json:
+        try:
+            review_overview = json.loads(pr_run.review_overview_json)
+        except json.JSONDecodeError:
+            pass
     try:
         snapshot = get_graph().get_state({"configurable": {"thread_id": thread_id}})
         values = snapshot.values or {}
@@ -426,6 +563,8 @@ def get_run_detail(thread_id: str, db: Session = Depends(get_db)) -> RunDetailRe
         test_results = values.get("test_results")
         human_decision = values.get("human_decision")
         human_feedback = values.get("human_feedback")
+        if not review_overview:
+            review_overview = values.get("review_overview")
     except Exception as exc:
         logger.warning("Could not load LangGraph checkpoint for %s: %s", thread_id, exc)
 
@@ -442,6 +581,7 @@ def get_run_detail(thread_id: str, db: Session = Depends(get_db)) -> RunDetailRe
         diff_text=pr_run.diff_text,
         status=pr_run.status,
         final_summary=pr_run.final_summary,
+        review_overview=review_overview,
         repo_full_name=pr_run.repo_full_name,
         pr_number=pr_run.pr_number,
         github_url=pr_run.github_url,
@@ -479,6 +619,21 @@ def get_run_detail(thread_id: str, db: Session = Depends(get_db)) -> RunDetailRe
                 resolved_at=esc.resolved_at,
             )
             for esc in escalations
+        ],
+        dismissed_findings=[
+            DismissedFindingResponse(
+                id=d.id,
+                thread_id=d.thread_id,
+                repo_full_name=d.repo_full_name,
+                finding_kind=d.finding_kind,
+                fingerprint=d.fingerprint,
+                rule_id=d.rule_id,
+                message=d.message,
+                snippet=d.snippet,
+                reason=d.reason,
+                created_at=d.created_at,
+            )
+            for d in dismissed
         ],
         events=events,
     )
@@ -581,36 +736,147 @@ def resolve_escalation(
     payload: ResolveEscalationRequest,
     db: Session = Depends(get_db),
 ) -> ResolveEscalationResponse:
-    """Record human decision in Postgres and enqueue Celery to resume the LangGraph checkpoint."""
-    esc = db.query(EscalationRequest).filter(EscalationRequest.id == escalation_id).first()
-    if not esc:
+    """Atomically resolve a pending HITL escalation and enqueue Celery resume once.
+
+    Using a conditional UPDATE (`WHERE id = :id AND status = 'pending'`) prevents
+    double-clicks or concurrent requests from dispatching duplicate resume workers.
+    """
+    existing = db.query(EscalationRequest).filter(EscalationRequest.id == escalation_id).first()
+    if not existing:
         raise HTTPException(status_code=404, detail=f"Escalation {escalation_id} not found.")
-    if esc.status != "pending":
-        raise HTTPException(status_code=409, detail=f"Escalation {escalation_id} is already '{esc.status}'.")
 
-    esc.status = payload.decision
-    esc.human_feedback = payload.feedback.strip() or None
-    esc.resolved_at = datetime.now(timezone.utc)
+    feedback = payload.feedback.strip() or None
+    now = datetime.now(timezone.utc)
+    stmt = (
+        update(EscalationRequest)
+        .where(
+            EscalationRequest.id == escalation_id,
+            EscalationRequest.status == "pending",
+        )
+        .values(status=payload.decision, human_feedback=feedback, resolved_at=now)
+    )
+    res = db.execute(stmt)
+    if res.rowcount != 1:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=f"Escalation {escalation_id} was already resolved.",
+        )
 
-    pr_run = db.query(PRRun).filter(PRRun.id == esc.run_id).first()
+    pr_run = db.query(PRRun).filter(PRRun.id == existing.run_id).first()
     if pr_run:
         pr_run.status = "running"
 
     db.commit()
-    db.refresh(esc)
+    db.refresh(existing)
 
     async_result = resume_pr_triage_task.delay(
-        esc.thread_id,
+        existing.thread_id,
         payload.decision,
-        payload.feedback.strip(),
+        feedback or "",
     )
     return ResolveEscalationResponse(
-        id=esc.id,
-        thread_id=esc.thread_id,
-        status=esc.status,
+        id=existing.id,
+        thread_id=existing.thread_id,
+        status=existing.status,
         task_id=async_result.id,
-        human_feedback=esc.human_feedback,
+        human_feedback=existing.human_feedback,
     )
+
+
+@app.post("/runs/{thread_id}/findings/dismiss", response_model=DismissedFindingResponse, status_code=201)
+def dismiss_finding(
+    thread_id: str,
+    payload: DismissFindingRequest,
+    db: Session = Depends(get_db),
+) -> DismissedFindingResponse:
+    """Mark a finding as a false positive and store a correction lesson in ChromaDB."""
+    pr_run = db.query(PRRun).filter(PRRun.thread_id == thread_id).first()
+    if not pr_run:
+        raise HTTPException(status_code=404, detail=f"Run '{thread_id}' not found.")
+
+    existing = (
+        db.query(DismissedFinding)
+        .filter(
+            DismissedFinding.thread_id == thread_id,
+            DismissedFinding.fingerprint == payload.fingerprint,
+        )
+        .first()
+    )
+    if existing:
+        return DismissedFindingResponse.model_validate(existing, from_attributes=True)
+
+    record = DismissedFinding(
+        thread_id=thread_id,
+        repo_full_name=pr_run.repo_full_name,
+        finding_kind=payload.finding_kind,
+        fingerprint=payload.fingerprint,
+        rule_id=payload.rule_id,
+        message=payload.message.strip(),
+        snippet=payload.snippet,
+        reason=payload.reason.strip(),
+    )
+    db.add(record)
+    db.commit()
+    db.refresh(record)
+
+    # Store corrective feedback in ChromaDB so future Security & Quality reviews learn from it
+    try:
+        lesson = (
+            f"FALSE POSITIVE / IGNORE ({payload.finding_kind}"
+            f"{f' · {payload.rule_id}' if payload.rule_id else ''}): "
+            f"{payload.message.strip()}. "
+            f"{f'Snippet: {payload.snippet.strip()}. ' if payload.snippet else ''}"
+            f"Maintainer note: {payload.reason.strip()}"
+        )
+        store_episodic_memory(
+            thread_id=thread_id,
+            summary=lesson,
+            metadata={
+                "thread_id": thread_id,
+                "repo": pr_run.repo_full_name or "local",
+                "human_decision": "false_positive",
+                "finding_kind": payload.finding_kind,
+            },
+            doc_id=f"fp-{record.id}",
+        )
+    except Exception as exc:
+        logger.warning("Failed to store false-positive lesson in ChromaDB: %s", exc)
+
+    return DismissedFindingResponse(
+        id=record.id,
+        thread_id=record.thread_id,
+        repo_full_name=record.repo_full_name,
+        finding_kind=record.finding_kind,
+        fingerprint=record.fingerprint,
+        rule_id=record.rule_id,
+        message=record.message,
+        snippet=record.snippet,
+        reason=record.reason,
+        created_at=record.created_at,
+    )
+
+
+@app.delete("/runs/{thread_id}/findings/dismiss/{dismiss_id}", status_code=204)
+def undo_dismiss_finding(
+    thread_id: str,
+    dismiss_id: int,
+    db: Session = Depends(get_db),
+) -> None:
+    """Restore a dismissed finding and remove its false-positive lesson from ChromaDB."""
+    record = (
+        db.query(DismissedFinding)
+        .filter(DismissedFinding.id == dismiss_id, DismissedFinding.thread_id == thread_id)
+        .first()
+    )
+    if not record:
+        raise HTTPException(status_code=404, detail="Dismissed finding not found.")
+    db.delete(record)
+    db.commit()
+    try:
+        delete_episodic_memory(f"fp-{dismiss_id}")
+    except Exception as exc:
+        logger.warning("Failed to delete false-positive lesson fp-%s: %s", dismiss_id, exc)
 
 
 @app.get("/memory/guidelines")

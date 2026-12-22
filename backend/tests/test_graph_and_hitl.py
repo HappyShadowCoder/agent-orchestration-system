@@ -37,8 +37,16 @@ def test_graph_completes_clean_pr_without_hitl():
         ),
     ]
 
+    fake_overview = {
+        "verdict": "looks_good",
+        "what_changed": "Added a clean helper function.",
+        "headline": "Safe to merge.",
+        "key_risks": [],
+        "next_step": "Merge when ready.",
+    }
     with (
         patch("app.agents.supervisor.get_supervisor_llm", return_value=_supervisor_sequence_llm(decisions)),
+        patch("app.agents.supervisor.generate_review_overview", return_value=fake_overview) as mock_ov,
         patch("app.agents.supervisor.store_episodic_memory") as mock_store,
         patch(
             "app.agents.workers.get_worker_llm",
@@ -59,8 +67,10 @@ def test_graph_completes_clean_pr_without_hitl():
         result = graph.invoke(state, config={"configurable": {"thread_id": "t-clean"}})
 
         assert result["final_summary"] == "Clean PR approved automatically."
+        assert result["review_overview"]["verdict"] == "looks_good"
         assert result["human_decision"] is None
         assert result["test_results"]["status"] == "passed"
+        mock_ov.assert_called_once()
         mock_store.assert_called_once()
 
 
@@ -78,6 +88,7 @@ def test_graph_pauses_with_interrupt_and_resumes_on_critical_finding():
 
     with (
         patch("app.agents.supervisor.get_supervisor_llm", return_value=_supervisor_sequence_llm(decisions)),
+        patch("app.agents.supervisor.generate_review_overview", return_value={"verdict": "action_required", "what_changed": "Added SQL query", "headline": "Block merge", "key_risks": ["SQLi"], "next_step": "Parameterize query"}),
         patch("app.agents.supervisor.store_episodic_memory"),
         patch("app.agents.supervisor.SessionLocal") as mock_session_cls,
         patch(

@@ -64,7 +64,7 @@ export function MemoryExplorer() {
   return (
     <div className="space-y-6 animate-enter">
       <div>
-        <h2 className="font-serif text-3xl tracking-tight text-[#F5F5F4]">
+        <h2 className="text-2xl sm:text-3xl font-semibold tracking-[-0.03em] text-[#F4F4F5]">
           ChromaDB Memory Explorer
         </h2>
         <p className="text-sm text-[#8B8B95] mt-1">

@@ -46,3 +46,19 @@ def test_create_run_enqueues_celery_task():
                 db.commit()
             finally:
                 db.close()
+
+
+def test_delete_run_removes_record_and_returns_204():
+    tid = "delete-smoke-run"
+    db = SessionLocal()
+    try:
+        db.add(PRRun(thread_id=tid, pr_title="delete test", diff_text="+ pass", status="completed"))
+        db.commit()
+    finally:
+        db.close()
+
+    with TestClient(app) as client:
+        res = client.delete(f"/runs/{tid}")
+        assert res.status_code == 204
+        assert client.get(f"/runs/{tid}").status_code == 404
+        assert client.delete(f"/runs/{tid}").status_code == 404

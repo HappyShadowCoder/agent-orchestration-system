@@ -1,5 +1,6 @@
 from app.db.chroma import (
     add_guideline,
+    delete_episodic_memory,
     delete_guideline,
     list_episodic_memories,
     list_guidelines,
@@ -11,6 +12,7 @@ from app.db.chroma import (
 from app.db.postgres import (
     AppSetting,
     Base,
+    DismissedFinding,
     EscalationRequest,
     PRRun,
     SessionLocal,
@@ -23,6 +25,7 @@ from app.db.postgres import (
 __all__ = [
     "AppSetting",
     "Base",
+    "DismissedFinding",
     "PRRun",
     "EscalationRequest",
     "ToolAuditLog",
@@ -37,5 +40,6 @@ __all__ = [
     "list_guidelines",
     "add_guideline",
     "delete_guideline",
+    "delete_episodic_memory",
     "list_episodic_memories",
 ]

@@ -1,3 +1,4 @@
+import json
 import logging
 from typing import Any
 
@@ -83,9 +84,12 @@ def _stream_and_finalize(thread_id: str, graph_input: Any) -> dict[str, Any]:
             return {"status": "awaiting_human", "thread_id": thread_id, "escalation": interrupted_payload}
 
         final_summary = values.get("final_summary") or "PR triage completed."
+        review_overview = values.get("review_overview")
         if pr_run:
             pr_run.status = "completed"
             pr_run.final_summary = final_summary
+            if review_overview:
+                pr_run.review_overview_json = json.dumps(review_overview)
             db.commit()
     finally:
         db.close()
@@ -96,6 +100,7 @@ def _stream_and_finalize(thread_id: str, graph_input: Any) -> dict[str, Any]:
         {
             "status": "completed",
             "final_summary": final_summary,
+            "review_overview": review_overview,
             "security_findings_count": len(values.get("security_findings") or []),
             "style_findings_count": len(values.get("style_findings") or []),
             "test_results": values.get("test_results"),
