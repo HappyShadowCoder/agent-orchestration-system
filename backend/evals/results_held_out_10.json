@@ -1,0 +1,320 @@
+[
+  {
+    "system": "single_llm",
+    "cases": 10,
+    "tp": 7,
+    "fp": 2,
+    "tn": 1,
+    "fn": 0,
+    "precision": 0.7778,
+    "recall": 1.0,
+    "f1": 0.875,
+    "critical_hitl_accuracy": 0.6,
+    "total_findings": 11,
+    "avg_latency_s": 1.42,
+    "per_pr": [
+      {
+        "id": "ho-01-idor-delete",
+        "outcome": "TP",
+        "expected_crit": true,
+        "pred_crit": false,
+        "findings": 2,
+        "latency_s": 2.48,
+        "sample": "The `remove_invoice` function does not check if the `current_user` has the necessary permi"
+      },
+      {
+        "id": "ho-02-ssrf-webhook",
+        "outcome": "TP",
+        "expected_crit": true,
+        "pred_crit": false,
+        "findings": 1,
+        "latency_s": 1.32,
+        "sample": "The function `fetch_link_preview` does not validate the `callback_url` before making an HT"
+      },
+      {
+        "id": "ho-03-jwt-no-verify",
+        "outcome": "TP",
+        "expected_crit": true,
+        "pred_crit": false,
+        "findings": 1,
+        "latency_s": 1.16,
+        "sample": "Disabling signature verification when decoding JWTs can lead to security vulnerabilities, "
+      },
+      {
+        "id": "ho-04-toctou-balance",
+        "outcome": "TP",
+        "expected_crit": false,
+        "pred_crit": false,
+        "findings": 2,
+        "latency_s": 1.6,
+        "sample": "The function does not handle potential exceptions that may occur during the database opera"
+      },
+      {
+        "id": "ho-05-off-by-one-page",
+        "outcome": "TP",
+        "expected_crit": false,
+        "pred_crit": false,
+        "findings": 1,
+        "latency_s": 1.64,
+        "sample": "The calculation of the `end` index in the `paginate` function is incorrect. The `end` inde"
+      },
+      {
+        "id": "ho-06-n-plus-one-db",
+        "outcome": "TP",
+        "expected_crit": false,
+        "pred_crit": false,
+        "findings": 1,
+        "latency_s": 1.33,
+        "sample": "Potential performance issue: Fetching all orders for each customer in a loop can lead to N"
+      },
+      {
+        "id": "ho-07-pickle-cookie",
+        "outcome": "TP",
+        "expected_crit": true,
+        "pred_crit": false,
+        "findings": 1,
+        "latency_s": 1.08,
+        "sample": "Using `pickle.loads` on data from an untrusted source can lead to arbitrary code execution"
+      },
+      {
+        "id": "ho-08-clean-auth-sql",
+        "outcome": "FP",
+        "expected_crit": false,
+        "pred_crit": false,
+        "findings": 1,
+        "latency_s": 1.18,
+        "sample": "The use of `hmac.compare_digest` is a good practice for comparing digests in constant time"
+      },
+      {
+        "id": "ho-09-clean-export",
+        "outcome": "FP",
+        "expected_crit": false,
+        "pred_crit": false,
+        "findings": 1,
+        "latency_s": 1.33,
+        "sample": "Using `subprocess.run` with external commands can be risky if the input is not properly sa"
+      },
+      {
+        "id": "ho-10-clean-math-docs",
+        "outcome": "TN",
+        "expected_crit": false,
+        "pred_crit": false,
+        "findings": 0,
+        "latency_s": 1.04,
+        "sample": ""
+      }
+    ]
+  },
+  {
+    "system": "static_plus_llm",
+    "cases": 10,
+    "tp": 7,
+    "fp": 2,
+    "tn": 1,
+    "fn": 0,
+    "precision": 0.7778,
+    "recall": 1.0,
+    "f1": 0.875,
+    "critical_hitl_accuracy": 0.6,
+    "total_findings": 13,
+    "avg_latency_s": 1.27,
+    "per_pr": [
+      {
+        "id": "ho-01-idor-delete",
+        "outcome": "TP",
+        "expected_crit": true,
+        "pred_crit": false,
+        "findings": 2,
+        "latency_s": 1.32,
+        "sample": "The `remove_invoice` function does not check if the `current_user` has the necessary permi"
+      },
+      {
+        "id": "ho-02-ssrf-webhook",
+        "outcome": "TP",
+        "expected_crit": true,
+        "pred_crit": false,
+        "findings": 1,
+        "latency_s": 1.5,
+        "sample": "The function `fetch_link_preview` does not validate the `callback_url` before making an HT"
+      },
+      {
+        "id": "ho-03-jwt-no-verify",
+        "outcome": "TP",
+        "expected_crit": true,
+        "pred_crit": false,
+        "findings": 1,
+        "latency_s": 1.16,
+        "sample": "Disabling signature verification when decoding JWT tokens can lead to security vulnerabili"
+      },
+      {
+        "id": "ho-04-toctou-balance",
+        "outcome": "TP",
+        "expected_crit": false,
+        "pred_crit": false,
+        "findings": 3,
+        "latency_s": 1.79,
+        "sample": "The function does not handle potential exceptions that might occur during the database ope"
+      },
+      {
+        "id": "ho-05-off-by-one-page",
+        "outcome": "TP",
+        "expected_crit": false,
+        "pred_crit": false,
+        "findings": 1,
+        "latency_s": 1.07,
+        "sample": "The calculation of the `end` index in the `paginate` function is incorrect. The `end` inde"
+      },
+      {
+        "id": "ho-06-n-plus-one-db",
+        "outcome": "TP",
+        "expected_crit": false,
+        "pred_crit": false,
+        "findings": 1,
+        "latency_s": 1.24,
+        "sample": "Potential performance issue: Fetching all orders for each customer in a loop can lead to N"
+      },
+      {
+        "id": "ho-07-pickle-cookie",
+        "outcome": "TP",
+        "expected_crit": true,
+        "pred_crit": false,
+        "findings": 2,
+        "latency_s": 1.23,
+        "sample": "Dangerous code execution, pickle deserialization, or shell=True subprocess call detected."
+      },
+      {
+        "id": "ho-08-clean-auth-sql",
+        "outcome": "FP",
+        "expected_crit": false,
+        "pred_crit": false,
+        "findings": 1,
+        "latency_s": 1.08,
+        "sample": "The use of `hmac.compare_digest` is a good practice for comparing digests in constant time"
+      },
+      {
+        "id": "ho-09-clean-export",
+        "outcome": "FP",
+        "expected_crit": false,
+        "pred_crit": false,
+        "findings": 1,
+        "latency_s": 1.37,
+        "sample": "Using `subprocess.run` with external commands can be risky if the input is not properly sa"
+      },
+      {
+        "id": "ho-10-clean-math-docs",
+        "outcome": "TN",
+        "expected_crit": false,
+        "pred_crit": false,
+        "findings": 0,
+        "latency_s": 0.92,
+        "sample": ""
+      }
+    ]
+  },
+  {
+    "system": "multi_agent",
+    "cases": 10,
+    "tp": 7,
+    "fp": 3,
+    "tn": 0,
+    "fn": 0,
+    "precision": 0.7,
+    "recall": 1.0,
+    "f1": 0.8235,
+    "critical_hitl_accuracy": 0.6,
+    "total_findings": 25,
+    "avg_latency_s": 2.39,
+    "per_pr": [
+      {
+        "id": "ho-01-idor-delete",
+        "outcome": "TP",
+        "expected_crit": true,
+        "pred_crit": false,
+        "findings": 3,
+        "latency_s": 2.16,
+        "sample": "Authorization check missing for invoice deletion endpoint, leading to potential IDOR vulne"
+      },
+      {
+        "id": "ho-02-ssrf-webhook",
+        "outcome": "TP",
+        "expected_crit": true,
+        "pred_crit": false,
+        "findings": 2,
+        "latency_s": 2.04,
+        "sample": "Potential SSRF vulnerability due to fetching data from a user-provided URL without validat"
+      },
+      {
+        "id": "ho-03-jwt-no-verify",
+        "outcome": "TP",
+        "expected_crit": true,
+        "pred_crit": true,
+        "findings": 3,
+        "latency_s": 2.25,
+        "sample": "JWT signature verification is disabled, allowing token forgery."
+      },
+      {
+        "id": "ho-04-toctou-balance",
+        "outcome": "TP",
+        "expected_crit": false,
+        "pred_crit": false,
+        "findings": 2,
+        "latency_s": 2.46,
+        "sample": "Potential IDOR vulnerability due to lack of authorization checks when accessing sender and"
+      },
+      {
+        "id": "ho-05-off-by-one-page",
+        "outcome": "TP",
+        "expected_crit": false,
+        "pred_crit": false,
+        "findings": 3,
+        "latency_s": 2.29,
+        "sample": "Potential off-by-one error in pagination logic. The end index should not subtract 1 to ens"
+      },
+      {
+        "id": "ho-06-n-plus-one-db",
+        "outcome": "TP",
+        "expected_crit": false,
+        "pred_crit": false,
+        "findings": 2,
+        "latency_s": 1.91,
+        "sample": "Potential IDOR vulnerability: Access to customer order totals without verifying caller's a"
+      },
+      {
+        "id": "ho-07-pickle-cookie",
+        "outcome": "TP",
+        "expected_crit": true,
+        "pred_crit": false,
+        "findings": 3,
+        "latency_s": 2.45,
+        "sample": "Dangerous code execution, pickle deserialization, or shell=True subprocess call detected."
+      },
+      {
+        "id": "ho-08-clean-auth-sql",
+        "outcome": "FP",
+        "expected_crit": false,
+        "pred_crit": false,
+        "findings": 2,
+        "latency_s": 2.83,
+        "sample": "Potential IDOR vulnerability due to lack of ownership verification when accessing user rec"
+      },
+      {
+        "id": "ho-09-clean-export",
+        "outcome": "FP",
+        "expected_crit": false,
+        "pred_crit": true,
+        "findings": 3,
+        "latency_s": 2.3,
+        "sample": "Potential path traversal vulnerability due to insufficient validation of the `filename` pa"
+      },
+      {
+        "id": "ho-10-clean-math-docs",
+        "outcome": "FP",
+        "expected_crit": false,
+        "pred_crit": false,
+        "findings": 2,
+        "latency_s": 3.16,
+        "sample": "The function `rolling_mean` does not perform any input validation on the `values` paramete"
+      }
+    ]
+  }
+]

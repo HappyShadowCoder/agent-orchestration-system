@@ -82,10 +82,20 @@ flowchart TD
     Celery -->|Live Step Events| Redis
 ```
 
+## Live Demo (Isolated Docker Sandbox)
+
+A real run against a temporary stdlib-only PR (`Qurating-Reimplementation#4`) with `AOS_API_KEY` enabled and `AOS_SANDBOX_IMAGE=aos-sandbox:local`: the dashboard unlocked via `Authorization: Bearer` + `fetch` SSE, ran the three parallel workers (`Trace (6)`), reported `Security: 0`, and caught the deliberate `pytest` assertion failure inside the non-root, `--network none`, read-only container.
+
+<p align="center">
+  <img src="docs/sandbox-failing-test-demo.jpg" alt="AOS Triage catching a failing pytest test inside the isolated Docker sandbox" width="100%" />
+</p>
+
+> *Note:* This screenshot was captured right before commit `f148c9f` / `efcbe81`, which updated the Walkthrough coordinator to automatically force `Action Required` / `High` merge risk whenever target tests fail or time out.
+
 ## Evaluation & Limitations
 
 - **Deterministic smoke suite** (`python backend/evals/run_eval.py`): tests basic static rules (`12/12` sanity check). Because this tiny suite closely mirrors the static scanner rules, it is **not** a measure of real-world recall.
-- **Held-out baseline harness** (`python backend/evals/compare_baselines.py --dataset held_out_prs.jsonl`): compares **`single_llm`** vs. **`static_plus_llm`** vs. **`multi_agent`** on precision, recall, F1, critical HITL accuracy, and latency. No pre-baked claims are included here until evaluated on 30–50 real unseen PRs.
+- **Baseline comparison harness** (`python backend/evals/compare_baselines.py --dataset backend/evals/held_out_10.jsonl`): compares `single_llm`, `static_plus_llm`, and `multi_agent`. Tested on **10 small synthetic cases** (raw output in `backend/evals/results_held_out_10.json`) — **too few to draw a conclusion**; run it on 30–50 real unseen PRs before claiming whether multi-agent beats a single LLM call.
 - **Known limitations:**
   - `Dockerfile.sandbox` pre-installs `pytest`, **not** arbitrary repos' `requirements.txt` packages—build a repo-specific image and set `AOS_SANDBOX_IMAGE` to run complex repos offline.
   - Diff chunking caps at 8 chunks × 5,500 chars per run to control LLM token cost; omitted characters are visibly reported in summaries/audit logs (and Walkthrough truncates at 16,000 chars with a visible note).
