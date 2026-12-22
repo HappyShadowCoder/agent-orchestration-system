@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/hero-banner.svg" alt="AOS Triage — Multi-Agent PR Orchestration System" width="100%" />
+  <img src="docs/hero-banner.svg" alt="DiffGate — Multi-Agent PR Triage & Review Gate" width="100%" />
 
   <br /><br />
 
@@ -34,7 +34,7 @@
 
 ---
 
-**AOS Triage** is a production-style **multi-agent PR & code-review orchestration system** built with **LangGraph**, **OpenAI / Anthropic**, **PostgreSQL**, **ChromaDB**, **Redis + Celery**, **FastAPI**, and **React**.
+**DiffGate** *(formerly AOS Triage)* is a **multi-agent PR triage & review gate** built with **LangGraph**, **OpenAI / Anthropic**, **PostgreSQL**, **ChromaDB**, **Redis + Celery**, **FastAPI**, and **React**.
 
 Instead of a single-prompt LLM demo, it coordinates specialized agents under a **Supervisor**, persists durable graph checkpoints for **human-in-the-loop (`interrupt()`) escalation**, learns from **false-positive feedback** in ChromaDB, posts **inline GitHub PR reviews with ```` ```suggestion ```` fix blocks**, and streams every step live over **Server-Sent Events (SSE)**.
 
@@ -87,7 +87,7 @@ flowchart TD
 A real run against a temporary stdlib-only PR (`Qurating-Reimplementation#4`) with `AOS_API_KEY` enabled and `AOS_SANDBOX_IMAGE=aos-sandbox:local`: the dashboard unlocked via `Authorization: Bearer` + `fetch` SSE, ran the three parallel workers (`Trace (6)`), reported `Security: 0`, and caught the deliberate `pytest` assertion failure inside the non-root, `--network none`, read-only container.
 
 <p align="center">
-  <img src="docs/sandbox-failing-test-demo.jpg" alt="AOS Triage catching a failing pytest test inside the isolated Docker sandbox" width="100%" />
+  <img src="docs/sandbox-failing-test-demo.jpg" alt="DiffGate catching a failing pytest test inside the isolated Docker sandbox" width="100%" />
 </p>
 
 > *Note:* This screenshot was captured right before commit `f148c9f` / `efcbe81`, which updated the Walkthrough coordinator to automatically force `Action Required` / `High` merge risk whenever target tests fail or time out.
@@ -197,7 +197,10 @@ agent-orchestration-system/
 ├── start.sh                      # One-command launcher (Docker + Celery + FastAPI + Vite)
 ├── docker-compose.yml            # PostgreSQL 16, Redis 7, ChromaDB
 ├── pyproject.toml                # Python dependencies & packaging
-├── docs/hero-banner.svg          # Animated README banner
+├── docs/
+│   ├── logo.svg                  # DiffGate geometric mark (also served as favicon)
+│   ├── hero-banner.svg           # Animated README banner
+│   └── sandbox-failing-test-demo.jpg
 ├── backend/
 │   ├── app/
 │   │   ├── main.py               # FastAPI routes & SSE streaming

@@ -111,10 +111,14 @@ export function App() {
     <div className="min-h-screen flex flex-col bg-[#0C0C0E] text-[#D4D4D8]">
       {/* Minimal Top Navbar: App Name + Settings Icon Only */}
       <header className="sticky top-0 z-30 h-14 shrink-0 bg-[#0C0C0E]/95 backdrop-blur-md border-b border-[#26262C] px-5 flex items-center justify-between">
-        <button type="button" onClick={handleNewReview} className="flex items-center gap-2.5">
-          <span className="w-2 h-5 rounded-sm bg-[#F97316]" />
+        <button type="button" onClick={handleNewReview} className="flex items-center gap-2.5 group">
+          <img
+            src="/logo.svg"
+            alt="DiffGate logo"
+            className="w-7 h-7 shrink-0 transition-transform duration-150 group-hover:scale-105"
+          />
           <span className="font-serif text-2xl tracking-tight text-[#F5F5F4] leading-none">
-            AOS Triage
+            DiffGate
           </span>
         </button>
 

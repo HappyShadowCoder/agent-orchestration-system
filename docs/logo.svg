@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="DiffGate logo">
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#141417" stroke="#2A2A32" stroke-width="2" />
+  <!-- Left main rail (base branch) -->
+  <line x1="21" y1="16" x2="21" y2="48" stroke="#F5F5F4" stroke-width="4" stroke-linecap="round" />
+  <!-- Right PR diff branch curving in through the gate -->
+  <path d="M 43 19 C 43 29, 32 30, 21 37" fill="none" stroke="#F97316" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" />
+  <!-- Gate pillar bar -->
+  <line x1="43" y1="31" x2="43" y2="48" stroke="#FB923C" stroke-width="4" stroke-linecap="round" opacity="0.55" />
+  <!-- Top & bottom commit nodes -->
+  <circle cx="21" cy="17" r="4.5" fill="#141417" stroke="#F5F5F4" stroke-width="3" />
+  <circle cx="43" cy="18" r="4.5" fill="#F97316" />
+  <circle cx="21" cy="47" r="4.5" fill="#141417" stroke="#F97316" stroke-width="3" />
+  <!-- Gate checkpoint lock bar -->
+  <rect x="33" y="34" width="17" height="6" rx="3" fill="#F97316" />
+  <circle cx="38" cy="37" r="1.4" fill="#141417" />
+</svg>
