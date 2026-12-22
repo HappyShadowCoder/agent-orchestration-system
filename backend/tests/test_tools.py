@@ -57,3 +57,29 @@ def test_scan_detects_multiline_sqli_and_timing_attack():
     rule_ids = {f["rule_id"] for f in findings}
     assert "SEC-003" in rule_ids
     assert "SEC-009" in rule_ids
+
+
+def test_scanner_reviewer_probes_path_traversal_comments_and_token_type():
+    # 1. Must catch os.path.join(BASE_DIR, user_input) regardless of variable name
+    traversal = scan_diff_for_secrets_and_vulns.invoke(
+        {"diff_text": "+ target = os.path.join(BASE_DIR, user_input)\n"}
+    )
+    assert any(f["rule_id"] == "SEC-008" and f["severity"] == "critical" for f in traversal)
+
+    # 2. Must NOT flag constant literal joins
+    const_join = scan_diff_for_secrets_and_vulns.invoke(
+        {"diff_text": '+ cfg = os.path.join(BASE_DIR, "config.json")\n'}
+    )
+    assert const_join == []
+
+    # 3. Must NOT flag token_type == "bearer"
+    token_type = scan_diff_for_secrets_and_vulns.invoke(
+        {"diff_text": '+ if token_type == "bearer":\n+     pass\n'}
+    )
+    assert token_type == []
+
+    # 4. Must NOT flag comments mentioning eval()
+    comment = scan_diff_for_secrets_and_vulns.invoke(
+        {"diff_text": "+ # Never use eval() on untrusted input\n+ x = 1  # avoids eval()\n"}
+    )
+    assert comment == []

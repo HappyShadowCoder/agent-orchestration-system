@@ -12,52 +12,51 @@ from app.db.postgres import get_checkpointer
 
 
 def _route_from_supervisor(state: AgentState) -> str:
-    """Conditional edge router driven by SupervisorDecision.next_worker."""
-    route = state.get("next_worker", "FINISH")
-    if route == "FINISH":
-        return END
-    if route in {"security", "performance_style", "test_runner", "hitl_escalation"}:
-        return route
+    """Deterministic edge router: pause for HITL when flagged, otherwise finish."""
+    if state.get("next_worker") == "hitl_escalation":
+        return "hitl_escalation"
     return END
 
 
 def build_graph(checkpointer: BaseCheckpointSaver | None = None) -> CompiledStateGraph:
-    """Assemble and compile the cyclic PR triage StateGraph.
+    """Assemble and compile the parallel PR triage StateGraph.
 
-    Topology:
-        START -> supervisor -> {security | performance_style | test_runner | hitl_escalation | END}
-        Every worker and hitl_escalation loops back to supervisor so it can decide
-        the next step or synthesize the final triage report.
+    Topology (deterministic fan-out / fan-in — zero wasted LLM routing hops):
+        START ─┬─> security ──────────┐
+               ├─> performance_style ─┼─> supervisor ─┬─> hitl_escalation ─> supervisor
+               └─> test_runner ───────┘               └─> END
 
-    Passing a PostgresSaver checkpointer persists state after every node and
-    enables interrupt() / Command(resume=...) across process restarts.
+    All three independent workers execute concurrently in one superstep and return
+    disjoint state keys (`security_findings`, `style_findings`, `test_results`).
+    The deterministic `supervisor` coordinator enforces the HITL gate via
+    `interrupt()`, generates the final Walkthrough, and persists episodic memory.
     """
     builder = StateGraph(AgentState)
 
-    builder.add_node("supervisor", supervisor_node)
     builder.add_node("security", security_node)
     builder.add_node("performance_style", performance_style_node)
     builder.add_node("test_runner", test_runner_node)
+    builder.add_node("supervisor", supervisor_node)
     builder.add_node("hitl_escalation", hitl_escalation_node)
 
-    builder.add_edge(START, "supervisor")
+    # Parallel fan-out: all three specialists start together
+    builder.add_edge(START, "security")
+    builder.add_edge(START, "performance_style")
+    builder.add_edge(START, "test_runner")
+
+    # Fan-in: once all three finish, the coordinator evaluates HITL & summarizes
+    builder.add_edge(["security", "performance_style", "test_runner"], "supervisor")
 
     builder.add_conditional_edges(
         "supervisor",
         _route_from_supervisor,
         {
-            "security": "security",
-            "performance_style": "performance_style",
-            "test_runner": "test_runner",
             "hitl_escalation": "hitl_escalation",
             END: END,
         },
     )
 
-    # All specialist nodes and HITL return control to the Supervisor
-    builder.add_edge("security", "supervisor")
-    builder.add_edge("performance_style", "supervisor")
-    builder.add_edge("test_runner", "supervisor")
+    # After human approval/rejection resumes, return to coordinator to finalize
     builder.add_edge("hitl_escalation", "supervisor")
 
     return builder.compile(checkpointer=checkpointer)
@@ -69,14 +68,22 @@ def get_graph() -> CompiledStateGraph:
     return build_graph(checkpointer=get_checkpointer())
 
 
-def make_initial_state(thread_id: str, pr_title: str, diff_text: str) -> dict[str, Any]:
+def make_initial_state(
+    thread_id: str,
+    pr_title: str,
+    diff_text: str,
+    repo_full_name: str | None = None,
+    pr_number: int | None = None,
+) -> dict[str, Any]:
     """Build the initial AgentState dictionary for a new PR triage run."""
     return {
         "messages": [],
         "thread_id": thread_id,
         "pr_title": pr_title,
         "diff_text": diff_text,
-        "next_worker": "security",
+        "repo_full_name": repo_full_name,
+        "pr_number": pr_number,
+        "next_worker": "supervisor",
         "iteration_count": 0,
         "confidence_score": 1.0,
         "security_findings": [],

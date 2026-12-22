@@ -1,4 +1,6 @@
 import json
+import logging
+import os
 import re
 from typing import Literal
 
@@ -22,9 +24,72 @@ from app.repo_config import (
     parse_repo_config,
 )
 from app.runtime_settings import get_effective_settings as get_settings
+from app.sandbox import run_target_repo_tests
+
+logger = logging.getLogger(__name__)
 
 _STATIC_RULE_ID_RE = re.compile(r"^(SEC|BUG)-\d{3}$", re.IGNORECASE)
 _DEF_WITH_ANNOTATIONS_RE = re.compile(r"""^\s*(async\s+)?def\s+\w+\(([^)]*)\)\s*->\s*[^:]+:""")
+_DIFF_FILE_SPLIT_RE = re.compile(r"(?=^diff --git )", re.MULTILINE)
+_MAX_CHUNK_CHARS = 5500
+_MAX_CHUNKS = 8
+
+
+def _chunk_diff_by_file(
+    diff_text: str, max_chars: int = _MAX_CHUNK_CHARS, max_chunks: int = _MAX_CHUNKS
+) -> list[str]:
+    """Split large diffs along `diff --git` file boundaries so files aren't silently truncated."""
+    if not diff_text.strip():
+        return []
+    if len(diff_text) <= max_chars:
+        return [diff_text]
+
+    sections = [s for s in _DIFF_FILE_SPLIT_RE.split(diff_text) if s.strip()]
+    if len(sections) <= 1:
+        # Single huge file or non-git snippet: split on line boundaries
+        chunks: list[str] = []
+        buf: list[str] = []
+        buf_len = 0
+        for line in diff_text.splitlines(keepends=True):
+            if buf and buf_len + len(line) > max_chars:
+                chunks.append("".join(buf))
+                buf = []
+                buf_len = 0
+                if len(chunks) >= max_chunks:
+                    break
+            buf.append(line)
+            buf_len += len(line)
+        if buf and len(chunks) < max_chunks:
+            chunks.append("".join(buf))
+        return chunks
+
+    chunks = []
+    current: list[str] = []
+    current_len = 0
+    for sec in sections:
+        if len(sec) > max_chars:
+            if current:
+                chunks.append("".join(current))
+                current = []
+                current_len = 0
+                if len(chunks) >= max_chunks:
+                    break
+            # Oversized single file: split on line boundaries
+            chunks.extend(_chunk_diff_by_file(sec, max_chars=max_chars, max_chunks=max_chunks - len(chunks)))
+            if len(chunks) >= max_chunks:
+                break
+            continue
+        if current and current_len + len(sec) > max_chars:
+            chunks.append("".join(current))
+            current = []
+            current_len = 0
+            if len(chunks) >= max_chunks:
+                break
+        current.append(sec)
+        current_len += len(sec)
+    if current and len(chunks) < max_chunks:
+        chunks.append("".join(current))
+    return chunks
 
 
 def _extract_added_lines(diff_text: str) -> list[tuple[int, str]]:
@@ -50,7 +115,6 @@ def _match_snippet_to_diff(
     norm = snippet.strip()
     if norm.startswith("+") and not norm.startswith("+++"):
         norm = norm[1:].strip()
-    # Compare single-line core (if LLM returned multiple lines, check the first non-empty line)
     first_line = next((ln.strip() for ln in norm.splitlines() if ln.strip()), "")
     if len(first_line) < 4:
         return None
@@ -75,7 +139,6 @@ def _is_false_type_annotation_claim(message: str, matched_line: str) -> bool:
     params = m.group(2).strip()
     if not params:
         return True
-    # Check each non-self/cls parameter carries a ':' type annotation
     parts = [p.strip() for p in params.split(",") if p.strip() and p.strip() != "*"]
     return all(":" in p or p in {"self", "cls"} for p in parts)
 
@@ -84,20 +147,32 @@ def _normalize_msg(text: str) -> str:
     return re.sub(r"\s+", " ", text.strip().lower())
 
 
-def _load_run_repo_config(thread_id: str) -> RepoConfig:
-    """Load optional `.aos.yml` / `.coderabbit.yaml` config attached to this PR run."""
+def _load_run_context(thread_id: str) -> tuple[RepoConfig, str | None, int | None]:
+    """Load optional `.aos.yml` config and GitHub target coordinates attached to this PR run."""
     db = SessionLocal()
     try:
         pr_run = db.query(PRRun).filter(PRRun.thread_id == thread_id).first()
-        return parse_repo_config(pr_run.repo_config_yaml if pr_run else None)
+        if not pr_run:
+            return RepoConfig(), None, None
+        return (
+            parse_repo_config(pr_run.repo_config_yaml),
+            pr_run.repo_full_name,
+            pr_run.pr_number,
+        )
     except Exception:
-        return RepoConfig()
+        return RepoConfig(), None, None
     finally:
         db.close()
 
 
+def _load_run_repo_config(thread_id: str) -> RepoConfig:
+    """Load optional `.aos.yml` / `.coderabbit.yaml` config attached to this PR run."""
+    cfg, _repo, _pr = _load_run_context(thread_id)
+    return cfg
+
+
 class SecurityFindingSchema(BaseModel):
-    rule_id: str = Field(description="Short rule identifier, e.g. SEC-LLM-01")
+    rule_id: str = Field(description="Short rule identifier, e.g. AI-SEC-01")
     severity: Literal["critical", "high", "medium", "low"]
     message: str
     recommendation: str
@@ -145,20 +220,22 @@ class StyleReview(BaseModel):
 
 
 def security_node(state: AgentState) -> dict:
+    """Security Agent: runs static AST/regex checks plus chunked, evidence-grounded LLM review."""
     settings = get_settings()
     thread_id = state["thread_id"]
     repo_cfg = _load_run_repo_config(thread_id)
     diff_text, _skipped = filter_diff_by_paths(state["diff_text"], repo_cfg.path_filters)
     path_notes = matching_path_instructions(diff_text, repo_cfg)
     static_findings = scan_diff_for_secrets_and_vulns.invoke({"diff_text": diff_text})
+    chunks = _chunk_diff_by_file(diff_text)
+
     log_tool_call(
         thread_id=thread_id,
         agent_name="security_agent",
         tool_name="scan_diff_for_secrets_and_vulns",
-        input_summary=f"PR: {state['pr_title']} ({len(diff_text)} chars)",
+        input_summary=f"PR: {state['pr_title']} ({len(diff_text)} chars, {len(chunks)} chunk(s))",
         output_summary=f"Found {len(static_findings)} static issue(s)",
     )
-    # Retrieve past review lessons / false-positive dismissals from ChromaDB
     past_lessons: list[dict] = []
     try:
         past_lessons = query_episodic_memory(f"{state['pr_title']}\n{diff_text[:800]}", k=3)
@@ -167,46 +244,52 @@ def security_node(state: AgentState) -> dict:
 
     added_lines = _extract_added_lines(diff_text)
     llm = get_worker_llm().with_structured_output(SecurityAssessment)
-    assessment: SecurityAssessment = llm.invoke(
-        [
-            SystemMessage(
-                content=(
-                    "You are a senior application security engineer reviewing a PR diff.\n"
-                    "Static checks already found the items below—do NOT duplicate them.\n"
-                    "Use unique rule IDs like `AI-SEC-01`, `AI-SEC-02` (never reuse `SEC-001`..`SEC-009` or `BUG-001`).\n"
-                    "Explicitly check for:\n"
-                    "- IDOR / broken object-level authorization (fetching a record by ID without verifying ownership against `current_user`).\n"
-                    "- Missing webhook HMAC signature verification ONLY on an HTTP/webhook endpoint handler that processes unauthenticated requests without calling a signature verifier function present in the diff (do NOT flag internal parser helpers invoked after `verify_signature()`).\n"
-                    "- Unsafe deserialization (`yaml.load`, `pickle`), path traversal, SSRF (unvalidated remote URL fetches), multi-line SQL injection (`.format()`, `%`, concat), or logging secrets/tokens.\n"
-                    "- Timing attacks on token/signature comparisons (`==` instead of `hmac.compare_digest`).\n"
-                    "Severity calibration: SQLi, RCE (`yaml.load`/`eval`/`shell=True`), hardcoded secrets, and path traversal are ALWAYS `critical`. "
-                    "IDOR, SSRF, missing webhook signature verification, timing attacks, and secret logging are `high` or `critical`.\n"
-                    "Anti-false-positive rule: NEVER flag pure display string formatting (like `f\"{code.upper()}: -${amount:.2f}\"`) as code injection.\n"
-                    "Evidence rule: EVERY finding MUST copy an exact added line verbatim from the diff into `snippet`—findings without a matching line from the diff are automatically discarded. "
-                    "Include `file_path` and a concise `suggested_fix` when a direct replacement line makes sense."
-                )
-            ),
-            HumanMessage(
-                content=(
-                    f"PR Title: {state['pr_title']}\n"
-                    f"Static Findings: {json.dumps(static_findings)}\n"
-                    f"Path-Specific Repo Instructions: {json.dumps(path_notes)}\n"
-                    f"Past Lessons / False Positives: {json.dumps(past_lessons)}\n\n"
-                    f"Diff:\n{diff_text[:6000]}"
-                )
-            ),
-        ]
-    )
+    raw_llm_findings: list[SecurityFindingSchema] = []
+    summaries: list[str] = []
 
-    # Deduplicate LLM findings against static findings, drop ungrounded hallucinations,
-    # and assign non-colliding AI-SEC-XX rule IDs when the LLM reuses static scanner IDs.
+    for idx, chunk in enumerate(chunks, start=1):
+        assessment: SecurityAssessment = llm.invoke(
+            [
+                SystemMessage(
+                    content=(
+                        "You are a senior application security engineer reviewing a PR diff.\n"
+                        "Static checks already reported the items below—do NOT duplicate them.\n"
+                        "Use unique rule IDs like `AI-SEC-01`, `AI-SEC-02` (never reuse `SEC-001`..`SEC-009` or `BUG-001`).\n"
+                        "Review the added code for real security vulnerabilities, including:\n"
+                        "- Authorization / IDOR flaws (accessing records without verifying caller ownership).\n"
+                        "- Injection vulnerabilities (SQL, command, template, code injection), ignoring benign display strings.\n"
+                        "- Unsafe deserialization, path traversal, SSRF, cryptographic weaknesses, or secrets leaked in logs.\n"
+                        "- Missing request authentication or signature verification on external endpoints "
+                        "(do NOT flag internal helper functions that are invoked after a verifier).\n"
+                        "Severity calibration: injection/RCE/hardcoded secrets/path traversal are `critical`; "
+                        "auth bypass/IDOR/SSRF/timing attacks/secret logging are `high` or `critical`.\n"
+                        "Respect any past false-positive corrections provided.\n"
+                        "Evidence rule: EVERY finding MUST copy an exact added line verbatim from this diff chunk into `snippet`—findings "
+                        "without a matching line are automatically discarded. Include `file_path` and a concise `suggested_fix` when helpful."
+                    )
+                ),
+                HumanMessage(
+                    content=(
+                        f"PR Title: {state['pr_title']} (Chunk {idx}/{len(chunks)})\n"
+                        f"Static Findings: {json.dumps(static_findings)}\n"
+                        f"Path-Specific Repo Instructions: {json.dumps(path_notes)}\n"
+                        f"Past Lessons / False Positives: {json.dumps(past_lessons)}\n\n"
+                        f"Diff:\n{chunk}"
+                    )
+                ),
+            ]
+        )
+        raw_llm_findings.extend(assessment.findings)
+        if assessment.summary:
+            summaries.append(assessment.summary)
+
     merged_findings: list[dict] = [dict(f) for f in static_findings]
     used_ids = {str(f.get("rule_id", "")).upper() for f in merged_findings}
     seen_keys = {
         (_normalize_msg(str(f.get("message", ""))), f.get("line")) for f in merged_findings
     }
     ai_seq = 1
-    for llm_f in assessment.findings:
+    for llm_f in raw_llm_findings:
         candidate = llm_f.model_dump()
         matched = _match_snippet_to_diff(candidate.get("snippet"), added_lines)
         if not matched:
@@ -222,7 +305,6 @@ def security_node(state: AgentState) -> dict:
             if ex_line == matched_line or (
                 ex_snip and (ex_snip == matched_text or ex_snip in matched_text or matched_text in ex_snip)
             ):
-                # Merge only if describing the same line/issue; allow distinct bugs on the same line only if rule differs
                 duplicate = existing
                 break
         if duplicate:
@@ -248,17 +330,17 @@ def security_node(state: AgentState) -> dict:
         used_ids.add(candidate["rule_id"])
         merged_findings.append(candidate)
 
-    all_findings = merged_findings
-    critical_findings = [f for f in all_findings if f.get("severity") == "critical"]
+    critical_findings = [f for f in merged_findings if f.get("severity") == "critical"]
+    combined_summary = " ".join(summaries[:2]) if summaries else "Security review complete."
 
     updates: dict = {
-        "security_findings": all_findings,
+        "security_findings": merged_findings,
         "messages": [
             AIMessage(
                 name="security_agent",
                 content=(
-                    f"[Security Agent] Found {len(all_findings)} issue(s) "
-                    f"({len(critical_findings)} critical). {assessment.summary}"
+                    f"[Security Agent] Found {len(merged_findings)} issue(s) "
+                    f"({len(critical_findings)} critical). {combined_summary}"
                 ),
             )
         ],
@@ -278,14 +360,12 @@ def security_node(state: AgentState) -> dict:
 
 
 def performance_style_node(state: AgentState) -> dict:
-    """Performance & Style Agent: reviews the diff against repo guidelines in ChromaDB.
-
-    Low-risk style notes are auto-approved without triggering HITL escalation.
-    """
+    """Performance & Style Agent: chunked, evidence-grounded review against ChromaDB guidelines."""
     thread_id = state["thread_id"]
     repo_cfg = _load_run_repo_config(thread_id)
     diff_text, _skipped = filter_diff_by_paths(state["diff_text"], repo_cfg.path_filters)
     path_notes = matching_path_instructions(diff_text, repo_cfg)
+    chunks = _chunk_diff_by_file(diff_text)
 
     memory_context = lookup_coding_guidelines.invoke(
         {"diff_summary": f"{state['pr_title']}\n{diff_text[:1000]}"}
@@ -294,48 +374,55 @@ def performance_style_node(state: AgentState) -> dict:
         thread_id=thread_id,
         agent_name="performance_style_agent",
         tool_name="lookup_coding_guidelines",
-        input_summary=state["pr_title"],
+        input_summary=f"{state['pr_title']} ({len(chunks)} chunk(s))",
         output_summary=(
             f"Retrieved {len(memory_context['guidelines'])} guidelines, "
             f"{len(memory_context['past_lessons'])} past lessons"
         ),
     )
+
     added_lines = _extract_added_lines(diff_text)
     llm = get_worker_llm().with_structured_output(StyleReview)
-    review: StyleReview = llm.invoke(
-        [
-            SystemMessage(
-                content=(
-                    "You are a staff software engineer reviewing a PR diff for performance, correctness, and style "
-                    "against the repository guidelines provided.\n"
-                    "Do NOT blindly echo Repo Guidelines—report an issue ONLY when a specific added line in the diff actually violates it.\n"
-                    "Explicitly check for:\n"
-                    "- Inverted comparisons or comment-vs-code logic bugs (e.g., comment says 'keep entries not expired yet' while code checks `expires_at < current`).\n"
-                    "- N+1 database queries ONLY when a query call actually sits inside a `for`/`while` loop in this diff.\n"
-                    "- Blocking synchronous I/O (`requests.get`, `time.sleep`, `open()`) ONLY inside `async def` functions (do NOT flag normal sync `def` functions).\n"
-                    "- Missing bounds validation on numeric inputs (e.g., discounts/percentages allowing negative or >100 values).\n"
-                    "- Broad `except Exception:` blocks that silently swallow errors or return fake success responses.\n"
-                    "- Missing type annotations ONLY when parameter types or `-> ReturnType` are genuinely absent on that `def` line.\n"
-                    "Evidence rule: EVERY finding MUST copy an exact added line verbatim from the diff into `snippet`—findings without a matching line from the diff are automatically discarded. "
-                    "Include `file_path` and a concise `suggested_fix` when applicable. Do not emit duplicate findings."
-                )
-            ),
-            HumanMessage(
-                content=(
-                    f"PR Title: {state['pr_title']}\n"
-                    f"Review Profile: {repo_cfg.profile}\n"
-                    f"Path-Specific Repo Instructions: {json.dumps(path_notes)}\n"
-                    f"Repo Guidelines: {json.dumps(memory_context['guidelines'])}\n"
-                    f"Past PR Lessons: {json.dumps(memory_context['past_lessons'])}\n\n"
-                    f"Diff:\n{diff_text[:6000]}"
-                )
-            ),
-        ]
-    )
+    raw_findings: list[StyleFindingSchema] = []
+    summaries: list[str] = []
+
+    for idx, chunk in enumerate(chunks, start=1):
+        review: StyleReview = llm.invoke(
+            [
+                SystemMessage(
+                    content=(
+                        "You are a staff software engineer reviewing a PR diff for correctness, performance, "
+                        "and maintainability against the repository guidelines provided.\n"
+                        "Do NOT echo Repo Guidelines unless a specific added line in this diff chunk actually violates them.\n"
+                        "Look for real issues including:\n"
+                        "- Logic bugs, off-by-one errors, inverted conditions, or mismatches between comments and behavior.\n"
+                        "- Performance regressions such as repeated queries inside loops or blocking I/O inside async functions.\n"
+                        "- Broad exception handlers that hide failures or return misleading success responses.\n"
+                        "- Missing input validation or missing type annotations when actually absent on that signature.\n"
+                        "Evidence rule: EVERY finding MUST copy an exact added line verbatim from this diff chunk into `snippet`—findings "
+                        "without a matching line are automatically discarded. Include `file_path` and a concise `suggested_fix` when applicable. "
+                        "Do not emit duplicate findings."
+                    )
+                ),
+                HumanMessage(
+                    content=(
+                        f"PR Title: {state['pr_title']} (Chunk {idx}/{len(chunks)})\n"
+                        f"Review Profile: {repo_cfg.profile}\n"
+                        f"Path-Specific Repo Instructions: {json.dumps(path_notes)}\n"
+                        f"Repo Guidelines: {json.dumps(memory_context['guidelines'])}\n"
+                        f"Past PR Lessons: {json.dumps(memory_context['past_lessons'])}\n\n"
+                        f"Diff:\n{chunk}"
+                    )
+                ),
+            ]
+        )
+        raw_findings.extend(review.findings)
+        if review.summary:
+            summaries.append(review.summary)
 
     findings: list[dict] = []
     seen_style_keys: set[tuple[str, int, str]] = set()
-    for raw_f in review.findings:
+    for raw_f in raw_findings:
         item = raw_f.model_dump()
         matched = _match_snippet_to_diff(item.get("snippet"), added_lines)
         if not matched:
@@ -355,30 +442,58 @@ def performance_style_node(state: AgentState) -> dict:
         item["snippet"] = matched_text[:120]
         findings.append(item)
 
-    # In "chill" profile (like CodeRabbit's chill mode), suppress low-severity style nitpicks
     if repo_cfg.profile == "chill":
         findings = [f for f in findings if f.get("severity") != "low"]
+
+    combined_summary = " ".join(summaries[:2]) if summaries else "Style and performance review complete."
     return {
         "style_findings": findings,
         "messages": [
             AIMessage(
                 name="performance_style_agent",
-                content=f"[Performance & Style Agent] {len(findings)} note(s). {review.summary}",
+                content=f"[Performance & Style Agent] {len(findings)} note(s). {combined_summary}",
             )
         ],
     }
 
 
 def test_runner_node(state: AgentState) -> dict:
-    """Test-Runner Agent: executes pytest in a sandboxed subprocess."""
+    """Test-Runner Agent: executes target repository tests in an isolated Docker container.
+
+    Never misleadingly runs AOS Triage's own `backend/tests` for external PRs or pasted diffs.
+    """
     thread_id = state["thread_id"]
-    result = run_sandboxed_pytest.invoke({"target_path": "backend/tests"})
+    _cfg, repo_full_name, pr_number = _load_run_context(thread_id)
+    repo_full_name = state.get("repo_full_name") or repo_full_name
+    pr_number = state.get("pr_number") if state.get("pr_number") is not None else pr_number
+
+    if not repo_full_name:
+        result = {
+            "status": "skipped",
+            "exit_code": None,
+            "summary": (
+                "Skipped: no target repository attached. Paste-a-diff runs skip pytest "
+                "instead of running AOS Triage's own test suite."
+            ),
+        }
+        tool_input = "no_target_repo"
+    elif repo_full_name.lower().endswith("/agent-orchestration-system") and os.environ.get("AOS_ALLOW_SELF_TESTS") == "1":
+        result = run_sandboxed_pytest.invoke({"target_path": "backend/tests"})
+        tool_input = "self:backend/tests"
+    else:
+        settings = get_settings()
+        result = run_target_repo_tests(
+            repo_full_name=repo_full_name,
+            pr_number=pr_number,
+            github_token=settings.github_token if settings.is_github_configured else None,
+        )
+        tool_input = f"docker:{repo_full_name}#{pr_number or 'head'}"
 
     log_tool_call(
         thread_id=thread_id,
         agent_name="test_runner_agent",
-        tool_name="run_sandboxed_pytest",
-        input_summary="backend/tests",
+        tool_name="run_target_repo_tests",
+        input_summary=tool_input,
         output_summary=f"status={result['status']}, exit_code={result['exit_code']}",
     )
 

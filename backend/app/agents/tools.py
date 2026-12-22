@@ -14,7 +14,35 @@ from app.db.postgres import SessionLocal, ToolAuditLog
 # Repo root is four levels up from backend/app/agents/tools.py
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
-# Regex patterns for deterministic static security checks on added diff lines
+
+def _strip_python_comment(line: str) -> str:
+    """Strip inline `# ...` comments outside single/double quotes."""
+    in_quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_quote:
+            escaped = True
+            continue
+        if ch in {"'", '"'}:
+            if in_quote is None:
+                in_quote = ch
+            elif in_quote == ch:
+                in_quote = None
+            continue
+        if ch == "#" and in_quote is None:
+            return line[:idx]
+    return line
+
+
+def _is_comment_line(line: str) -> bool:
+    stripped = line.strip()
+    return not stripped or stripped.startswith(("#", "//", "/*", "*"))
+
+
+# Regex patterns for deterministic static security checks on code lines (comments stripped)
 _SECURITY_PATTERNS: list[tuple[str, str, re.Pattern[str], str]] = [
     (
         "SEC-001",
@@ -25,7 +53,10 @@ _SECURITY_PATTERNS: list[tuple[str, str, re.Pattern[str], str]] = [
     (
         "SEC-002",
         "critical",
-        re.compile(r"""(password|secret|api_key|token)\s*=\s*["'][^"']{4,}["']""", re.IGNORECASE),
+        re.compile(
+            r"""\b[a-zA-Z0-9_]*(password|secret|api_key|access_token|auth_token|signing_secret)\s*=\s*["'][^"']{4,}["']""",
+            re.IGNORECASE,
+        ),
         "Hardcoded credential assignment detected.",
     ),
     (
@@ -62,31 +93,82 @@ _SECURITY_PATTERNS: list[tuple[str, str, re.Pattern[str], str]] = [
         "SEC-007",
         "high",
         re.compile(
-            r"""\b(logger\.(debug|info|warning|error|critical)|print)\s*\([^)]*\b(token|api_key|secret|password)\b""",
+            r"""\b(logger\.(debug|info|warning|error|critical)|print)\s*\([^)]*\b(token|api_key|secret|password|signing_secret)\b""",
             re.IGNORECASE,
         ),
         "Sensitive token, secret, or password may be leaked into application logs.",
     ),
-    (
-        "SEC-008",
-        "critical",
-        re.compile(r"""\bos\.path\.join\s*\([^)]*,\s*[a-zA-Z_]*(file|path|name|target)""", re.IGNORECASE),
-        "Potential path traversal: user-supplied filename joined directly into a filesystem path without containment check.",
-    ),
-    (
-        "SEC-009",
-        "medium",
-        re.compile(
-            r"""\b(provided_sig|provided|sig|signature|token|secret|password|digest)\w*\s*==\s*""",
-            re.IGNORECASE,
-        ),
-        "Secret/token compared with '=='; use hmac.compare_digest() to prevent timing attacks.",
-    ),
 ]
+
+_TIMING_SAFE_VAR_RE = re.compile(
+    r"""\b(provided_sig|sig|signature|digest|hmac_val|expected_sig|secret|password|api_key|auth_token|signing_secret|token)\b""",
+    re.IGNORECASE,
+)
+_NON_SECRET_TOKEN_RE = re.compile(
+    r"""\btoken_(type|url|count|id|name|limit|length|expiry|ttl|scope|prefix)\b""",
+    re.IGNORECASE,
+)
+_EQ_COMPARISON_RE = re.compile(
+    r"""([a-zA-Z_][\w\.]*)\s*==\s*([^=,\)\n:#]+)""",
+)
+_LITERAL_RHS_RE = re.compile(
+    r"""^\s*(["'].*["']|\d+(\.\d+)?|None|True|False|\[\]|\{\})\s*$"""
+)
+
+
+def _check_timing_attack(line_no: int, code_line: str) -> dict[str, Any] | None:
+    """Flag `==` comparisons on secret/signature variables ONLY against non-literal expressions."""
+    for match in _EQ_COMPARISON_RE.finditer(code_line):
+        lhs, rhs = match.group(1).strip(), match.group(2).strip()
+        if _NON_SECRET_TOKEN_RE.search(lhs) or _NON_SECRET_TOKEN_RE.search(rhs):
+            continue
+        if _LITERAL_RHS_RE.match(rhs) or _LITERAL_RHS_RE.match(lhs):
+            continue
+        if _TIMING_SAFE_VAR_RE.search(lhs) or _TIMING_SAFE_VAR_RE.search(rhs):
+            return {
+                "rule_id": "SEC-009",
+                "severity": "medium",
+                "line": line_no,
+                "snippet": code_line.strip()[:120],
+                "message": "Secret/signature compared with '=='; use hmac.compare_digest() to prevent timing attacks.",
+            }
+    return None
+
+
+_OS_PATH_JOIN_RE = re.compile(r"""\bos\.path\.join\s*\(([^)]+)\)""")
+
+
+def _check_path_traversal(line_no: int, code_line: str) -> dict[str, Any] | None:
+    """Flag os.path.join(base, dynamic_arg) regardless of variable name, ignoring constant literals."""
+    if "commonpath" in code_line or "relative_to" in code_line:
+        return None
+    for match in _OS_PATH_JOIN_RE.finditer(code_line):
+        args = [a.strip() for a in match.group(1).split(",") if a.strip()]
+        if len(args) < 2:
+            continue
+        # Inspect every component after the base path; skip pure string literals and __file__/dirname constants
+        for arg in args[1:]:
+            if (arg.startswith('"') and arg.endswith('"')) or (arg.startswith("'") and arg.endswith("'")):
+                continue
+            if arg in {"__file__", "os.pardir", ".."}:
+                continue
+            # Flag dynamic variable/attribute/call expressions passed as path segments
+            if re.match(r"""^[a-zA-Z_][\w\.\[\]]*(\(.*\))?$""", arg) or arg.startswith("f\"") or arg.startswith("f'"):
+                return {
+                    "rule_id": "SEC-008",
+                    "severity": "critical",
+                    "line": line_no,
+                    "snippet": code_line.strip()[:120],
+                    "message": (
+                        f"Potential path traversal: dynamic value '{arg}' joined via os.path.join() "
+                        "without verifying containment (e.g., os.path.commonpath / Path.relative_to)."
+                    ),
+                }
+    return None
 
 
 def _scan_multiline_sqli(added_lines: list[tuple[int, str]], existing_lines: set[int]) -> list[dict[str, Any]]:
-    """Catch SQL queries constructed across multiple lines with .format(), %, or f-strings."""
+    """Catch SQL queries constructed across multiple lines with .format(), %, or string concat."""
     findings: list[dict[str, Any]] = []
     sql_keyword_re = re.compile(r"""\b(SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b""", re.IGNORECASE)
     unsafe_tail_re = re.compile(r"""(\.format\s*\(|["']\s*%\s*[^=\s]|["']\s*\+\s*[a-zA-Z_])""")
@@ -97,9 +179,7 @@ def _scan_multiline_sqli(added_lines: list[tuple[int, str]], existing_lines: set
             continue
         window = added_lines[i : min(i + 6, n)]
         joined = " ".join(t.strip() for _, t in window)
-        # Only inspect windows that stay inside the same expression block
         if unsafe_tail_re.search(joined):
-            # Prefer reporting the line containing .format( / % / + when present
             report_line, report_snip = line_no, text.strip()[:120]
             for w_line, w_text in window:
                 if unsafe_tail_re.search(w_text):
@@ -123,9 +203,8 @@ def _scan_multiline_sqli(added_lines: list[tuple[int, str]], existing_lines: set
 def _scan_python_ast_added_lines(
     added_lines: list[tuple[int, str]],
 ) -> list[dict[str, Any]]:
-    """Use Python's ast module to catch structural bugs (e.g., mutable default args) safely."""
+    """Use Python's ast module (plus regex fallback for partial diffs) to catch mutable default args."""
     findings: list[dict[str, Any]] = []
-    # Match def lines directly via regex + ast fallback so partial diffs still parse cleanly
     mutable_default_re = re.compile(r"""^\s*(async\s+)?def\s+\w+\([^)]*=\s*(\[\]|\{\}|set\(\))""")
     for line_no, text in added_lines:
         if mutable_default_re.search(text):
@@ -138,7 +217,6 @@ def _scan_python_ast_added_lines(
                     "message": "Mutable default argument ([], {}, set()) is shared across calls; default to None and initialize inside the function.",
                 }
             )
-    # Try parsing the full added snippet as Python AST to catch multi-line mutable defaults too
     code = "\n".join(text for _, text in added_lines)
     if code.strip():
         try:
@@ -199,29 +277,43 @@ def log_tool_call(
 
 @tool
 def scan_diff_for_secrets_and_vulns(diff_text: str) -> list[dict[str, Any]]:
-    """Run static regex + Python AST checks on added lines in a PR diff."""
+    """Run static regex + comment-aware + AST checks on added lines in a PR diff."""
     findings: list[dict[str, Any]] = []
     added_lines: list[tuple[int, str]] = []
     lines = diff_text.splitlines()
-    # Focus on added lines in unified diffs; if not a unified diff, scan all lines
     has_diff_markers = any(line.startswith("+") and not line.startswith("+++") for line in lines)
 
     for idx, line in enumerate(lines, start=1):
         if has_diff_markers and (not line.startswith("+") or line.startswith("+++")):
             continue
-        clean_line = line[1:] if line.startswith("+") else line
-        added_lines.append((idx, clean_line))
+        raw_line = line[1:] if line.startswith("+") else line
+        if _is_comment_line(raw_line):
+            continue
+        code_line = _strip_python_comment(raw_line)
+        if not code_line.strip():
+            continue
+        added_lines.append((idx, code_line))
+
         for rule_id, severity, pattern, message in _SECURITY_PATTERNS:
-            if pattern.search(clean_line):
+            if pattern.search(code_line):
                 findings.append(
                     {
                         "rule_id": rule_id,
                         "severity": severity,
                         "line": idx,
-                        "snippet": clean_line.strip()[:120],
+                        "snippet": raw_line.strip()[:120],
                         "message": message,
                     }
                 )
+        path_finding = _check_path_traversal(idx, code_line)
+        if path_finding:
+            path_finding["snippet"] = raw_line.strip()[:120]
+            findings.append(path_finding)
+        timing_finding = _check_timing_attack(idx, code_line)
+        if timing_finding:
+            timing_finding["snippet"] = raw_line.strip()[:120]
+            findings.append(timing_finding)
+
     sqli_lines = {int(f["line"]) for f in findings if f.get("rule_id") == "SEC-003" and f.get("line")}
     findings.extend(_scan_multiline_sqli(added_lines, sqli_lines))
     findings.extend(_scan_python_ast_added_lines(added_lines))
@@ -241,7 +333,11 @@ def lookup_coding_guidelines(diff_summary: str) -> dict[str, Any]:
 
 @tool
 def run_sandboxed_pytest(target_path: str = "backend/tests") -> dict[str, Any]:
-    """Execute pytest in a subprocess with a 30s timeout and return structured pass/fail results."""
+    """Execute pytest on a local repo path inside a subprocess with containment & 30s timeout.
+
+    NOTE: Only invoke this for local self-repo checks. For external GitHub PRs, use
+    `app.sandbox.run_target_repo_tests()` so we never misleadingly run AOS Triage's own tests.
+    """
     path = Path(target_path)
     if not path.is_absolute():
         path = (_REPO_ROOT / path).resolve()
@@ -287,7 +383,6 @@ def run_sandboxed_pytest(target_path: str = "backend/tests") -> dict[str, Any]:
             start_new_session=True,
         )
         output = (proc.stdout + "\n" + proc.stderr).strip()
-        # pytest exit code 5 means no tests were collected
         status = "passed" if proc.returncode == 0 else ("no_tests" if proc.returncode == 5 else "failed")
         return {
             "status": status,
@@ -298,5 +393,5 @@ def run_sandboxed_pytest(target_path: str = "backend/tests") -> dict[str, Any]:
         return {
             "status": "timeout",
             "exit_code": -1,
-            "summary": "pytest exceeded the 30s sandbox timeout.",
+            "summary": f"pytest timed out after 30s on '{target_path}'.",
         }

@@ -50,6 +50,8 @@ class Settings(BaseSettings):
     aos_encryption_key: str | None = None
     # Fail-closed by default: unsigned /webhooks/github requests are rejected unless explicitly allowed
     allow_unsigned_webhooks: bool = False
+    # Optional API key for remote deployments; when set, require Bearer/X-API-Key on API endpoints
+    aos_api_key: str | None = None
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000"
 
     def is_provider_configured(self, provider: ProviderName) -> bool:

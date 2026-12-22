@@ -27,6 +27,8 @@ class AgentState(TypedDict):
     thread_id: str
     pr_title: str
     diff_text: str
+    repo_full_name: str | None
+    pr_number: int | None
 
     # --- Supervisor Routing & Guardrails ---
     next_worker: WorkerRoute

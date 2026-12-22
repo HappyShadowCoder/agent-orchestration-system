@@ -134,6 +134,8 @@ def run_pr_triage_task(self, thread_id: str) -> dict[str, Any]:
             raise ValueError(f"PRRun not found for thread_id={thread_id}")
         pr_title = pr_run.pr_title
         diff_text = pr_run.diff_text
+        repo_full_name = pr_run.repo_full_name
+        pr_number = pr_run.pr_number
         pr_run.status = "running"
         db.commit()
     finally:
@@ -146,7 +148,13 @@ def run_pr_triage_task(self, thread_id: str) -> dict[str, Any]:
     )
 
     try:
-        initial_state = make_initial_state(thread_id=thread_id, pr_title=pr_title, diff_text=diff_text)
+        initial_state = make_initial_state(
+            thread_id=thread_id,
+            pr_title=pr_title,
+            diff_text=diff_text,
+            repo_full_name=repo_full_name,
+            pr_number=pr_number,
+        )
         return _stream_and_finalize(thread_id, initial_state)
     except Exception as exc:
         logger.exception("PR triage failed for thread_id=%s", thread_id)

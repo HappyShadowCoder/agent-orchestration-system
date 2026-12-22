@@ -136,132 +136,84 @@ class SupervisorDecision(BaseModel):
 
 
 def supervisor_node(state: AgentState) -> dict:
-    """Supervisor Agent: orchestrates workers, enforces iteration limits, and triggers HITL."""
-    settings = get_settings()
+    """Deterministic coordinator executed after the parallel worker fan-in.
+
+    Why no LLM routing call here? Security, Performance & Style, and Test-Runner all
+    need to run on every PR anyway. Running them in parallel and coordinating here
+    with plain Python eliminates 3–4 unnecessary sequential LLM calls per PR while
+    keeping durable HITL interrupt/resume semantics intact.
+    """
     iteration = state.get("iteration_count", 0) + 1
+    security_findings = state.get("security_findings") or []
+    style_findings = state.get("style_findings") or []
+    test_results = state.get("test_results") or {}
+    human_decision = state.get("human_decision")
+    human_feedback = state.get("human_feedback")
 
-    # 1. Hard guardrail: stop if max iterations reached
-    if iteration > settings.max_iterations:
-        summary = (
-            f"PR Triage reached max iterations ({settings.max_iterations}). "
-            f"Security findings: {len(state.get('security_findings', []))}, "
-            f"Style notes: {len(state.get('style_findings', []))}."
-        )
-        return {
-            "next_worker": "FINISH",
-            "iteration_count": iteration,
-            "final_summary": summary,
-            "messages": [AIMessage(name="supervisor", content=f"[Supervisor] {summary}")],
-        }
-
-    # 2. Deterministic HITL gate: if a worker flagged critical risk and no human has decided yet
-    if state.get("requires_hitl") and not state.get("human_decision"):
+    # Deterministic HITL gate: pause before finalizing when critical risk has no human decision yet
+    if state.get("requires_hitl") and not human_decision:
         return {
             "next_worker": "hitl_escalation",
             "iteration_count": iteration,
             "messages": [
                 AIMessage(
                     name="supervisor",
-                    content=f"[Supervisor] Escalating to human review: {state.get('hitl_reason')}",
+                    content=f"[Coordinator] Escalating to human review: {state.get('hitl_reason')}",
                 )
             ],
         }
 
-    # 3. Ask Supervisor LLM which worker should run next (or FINISH)
-    llm = get_supervisor_llm().with_structured_output(SupervisorDecision)
-    status_snapshot = {
-        "pr_title": state["pr_title"],
-        "security_done": bool(state.get("security_findings") is not None and any(
-            getattr(m, "name", None) == "security_agent" for m in state.get("messages", [])
-        )),
-        "security_count": len(state.get("security_findings", [])),
-        "style_done": any(
-            getattr(m, "name", None) == "performance_style_agent" for m in state.get("messages", [])
-        ),
-        "style_count": len(state.get("style_findings", [])),
-        "tests_done": state.get("test_results") is not None,
-        "test_status": (state.get("test_results") or {}).get("status"),
-        "human_decision": state.get("human_decision"),
-        "human_feedback": state.get("human_feedback"),
-    }
+    critical_count = sum(1 for f in security_findings if f.get("severity") == "critical")
+    test_status = test_results.get("status", "not_run")
+    summary_parts = [
+        f"Completed parallel triage for '{state['pr_title']}'.",
+        f"Security: {len(security_findings)} finding(s) ({critical_count} critical).",
+        f"Style/Performance: {len(style_findings)} note(s).",
+        f"Tests: {test_status}.",
+    ]
+    if human_decision:
+        summary_parts.append(f"Human decision: {human_decision.upper()}.")
+    final_text = " ".join(summary_parts)
 
-    decision: SupervisorDecision = llm.invoke(
-        [
-            SystemMessage(
-                content=(
-                    "You are the Lead Engineering Supervisor triaging a Pull Request.\n"
-                    "Available workers:\n"
-                    "- 'security': static + LLM security scan\n"
-                    "- 'performance_style': ChromaDB coding-guideline & performance review\n"
-                    "- 'test_runner': sandboxed pytest execution\n"
-                    "Run any worker that has not completed yet (security_done, style_done, tests_done). "
-                    "Once all three are done (and any human_decision is recorded), return 'FINISH' "
-                    "with a clear markdown `final_summary`."
-                )
-            ),
-            HumanMessage(content=f"Current workflow status:\n{status_snapshot}"),
-        ]
-    )
-
-    # Low-confidence escalation check
-    if (
-        decision.next_worker != "FINISH"
-        and decision.confidence_score < settings.hitl_confidence_threshold
-        and not state.get("human_decision")
-    ):
-        return {
-            "next_worker": "hitl_escalation",
-            "iteration_count": iteration,
-            "confidence_score": decision.confidence_score,
-            "requires_hitl": True,
-            "hitl_severity": "medium",
-            "hitl_reason": f"Low supervisor confidence ({decision.confidence_score:.2f}): {decision.reasoning}",
-            "proposed_action": f"Confirm next step ({decision.next_worker}) for PR '{state['pr_title']}'",
-            "messages": [AIMessage(name="supervisor", content=f"[Supervisor] Low confidence; escalating.")],
-        }
-
-    updates: dict = {
-        "next_worker": decision.next_worker,
+    updates: dict[str, Any] = {
+        "next_worker": "FINISH",
         "iteration_count": iteration,
-        "confidence_score": decision.confidence_score,
+        "confidence_score": 1.0,
+        "final_summary": final_text,
         "messages": [
             AIMessage(
                 name="supervisor",
-                content=f"[Supervisor -> {decision.next_worker}] {decision.reasoning}",
+                content=f"[Coordinator -> FINISH] {final_text}",
             )
         ],
     }
 
-    if decision.next_worker == "FINISH":
-        final_text = decision.final_summary or decision.reasoning
-        updates["final_summary"] = final_text
-        # Generate a real AI plain-English Review Overview from the actual diff + findings
-        try:
-            updates["review_overview"] = generate_review_overview(
-                pr_title=state["pr_title"],
-                diff_text=state["diff_text"],
-                security_findings=state.get("security_findings") or [],
-                style_findings=state.get("style_findings") or [],
-                test_results=state.get("test_results"),
-                human_decision=state.get("human_decision"),
-                human_feedback=state.get("human_feedback"),
-            )
-        except Exception as exc:
-            logger.warning("Failed to generate AI review overview for %s: %s", state["thread_id"], exc)
+    # Generate a plain-English Review Overview from the actual diff + findings
+    try:
+        updates["review_overview"] = generate_review_overview(
+            pr_title=state["pr_title"],
+            diff_text=state["diff_text"],
+            security_findings=security_findings,
+            style_findings=style_findings,
+            test_results=test_results or None,
+            human_decision=human_decision,
+            human_feedback=human_feedback,
+        )
+    except Exception as exc:
+        logger.warning("Failed to generate AI review overview for %s: %s", state["thread_id"], exc)
 
-        # Store completed review summary in ChromaDB episodic memory for future PRs.
-        # Guard so a transient vector-store error never drops the finished review.
-        try:
-            store_episodic_memory(
-                thread_id=state["thread_id"],
-                summary=f"PR '{state['pr_title']}': {final_text}",
-                metadata={
-                    "thread_id": state["thread_id"],
-                    "human_decision": state.get("human_decision") or "auto",
-                },
-            )
-        except Exception as exc:
-            logger.warning("Failed to store episodic memory for %s: %s", state["thread_id"], exc)
+    # Store completed review summary in ChromaDB episodic memory for future PRs.
+    try:
+        store_episodic_memory(
+            thread_id=state["thread_id"],
+            summary=f"PR '{state['pr_title']}': {final_text}",
+            metadata={
+                "thread_id": state["thread_id"],
+                "human_decision": human_decision or "auto",
+            },
+        )
+    except Exception as exc:
+        logger.warning("Failed to store episodic memory for %s: %s", state["thread_id"], exc)
 
     return updates
 

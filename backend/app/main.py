@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import json
 import logging
 import uuid
@@ -10,7 +11,7 @@ import httpx
 import redis.asyncio as aioredis
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import desc, func, text, update
 from sqlalchemy.orm import Session
 
@@ -116,6 +117,29 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+_PUBLIC_PATHS = {"/health", "/docs", "/openapi.json", "/redoc", "/webhooks/github"}
+
+
+@app.middleware("http")
+async def require_api_key_if_configured(request: Request, call_next):
+    """Opt-in bearer / X-API-Key auth for non-localhost deployments.
+
+    When AOS_API_KEY is unset (local dev), requests pass through unchanged.
+    When AOS_API_KEY is set, every non-public endpoint requires a constant-time match.
+    """
+    expected_key = get_settings().aos_api_key
+    if (
+        expected_key
+        and request.method != "OPTIONS"
+        and request.url.path not in _PUBLIC_PATHS
+    ):
+        auth_header = request.headers.get("authorization", "")
+        bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+        provided = request.headers.get("x-api-key") or bearer
+        if not provided or not hmac.compare_digest(provided, expected_key):
+            return JSONResponse(status_code=401, content={"detail": "Invalid or missing API key."})
+    return await call_next(request)
 
 
 @app.get("/health")

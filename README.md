@@ -14,8 +14,8 @@
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/pytest-32_passing-22C55E?style=flat-square" alt="32 tests passing" />
-    <img src="https://img.shields.io/badge/blind_PR_recall-100%25_(12%2F12)-F97316?style=flat-square" alt="100% blind recall" />
+    <img src="https://img.shields.io/badge/pytest-35_passing-22C55E?style=flat-square" alt="35 tests passing" />
+    <img src="https://img.shields.io/badge/architecture-Parallel_Fan--Out-F97316?style=flat-square" alt="Parallel Fan-Out" />
     <img src="https://img.shields.io/badge/tokens_at_rest-Fernet_Encrypted-F59E0B?style=flat-square" alt="Fernet encrypted" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-52525B?style=flat-square" alt="MIT License" /></a>
     <a href="https://github.com/HappyShadowCoder/agent-orchestration-system/stargazers"><img src="https://img.shields.io/github/stars/HappyShadowCoder/agent-orchestration-system?style=flat-square&color=F97316" alt="GitHub stars" /></a>
@@ -25,7 +25,7 @@
   <p>
     <a href="#architecture">Architecture</a> ·
     <a href="#quickstart">Quickstart</a> ·
-    <a href="#blind-benchmark-results">Benchmarks</a> ·
+    <a href="#evaluation--limitations">Evaluation</a> ·
     <a href="#github-pr-integration">GitHub Integration</a> ·
     <a href="#security-hardening">Security</a> ·
     <a href="#api-reference">API</a>
@@ -42,7 +42,9 @@ Instead of a single-prompt LLM demo, it coordinates specialized agents under a *
 
 | Capability | What It Does |
 | --- | --- |
-| **Supervisor Delegation** | LangGraph cyclic state machine routing between `Security`, `Performance & Style`, `Test-Runner`, and `HITL Gate` with configurable `MAX_ITERATIONS` and confidence thresholds. |
+| **Parallel Fan-Out Orchestration** | LangGraph runs `Security`, `Performance & Style`, and `Test-Runner` **concurrently in one superstep**, then hands off to a deterministic coordinator for the **HITL Gate**, Walkthrough, and memory storage—eliminating unnecessary sequential LLM routing calls. |
+| **Per-File Diff Chunking** | Splits large multi-file PRs along `diff --git` boundaries instead of truncating everything past `6,000` characters. |
+| **Isolated Target-Repo Test Runner** | Shallow-clones the PR head and executes its `pytest` suite inside an ephemeral `--network none`, read-only Docker container (`AOS_SANDBOX_IMAGE`). Paste-a-diff runs honestly skip tests instead of running AOS Triage's own suite. |
 | **CodeRabbit-Style Walkthrough** | AI-generated plain-English summary with **Review Effort (`1–5`)**, **Merge Risk (`minimal → critical`)**, **What Changed**, **Key Risks**, **Changed Files** table, and auto-rendered **Mermaid Sequence Diagrams**. |
 | **`.aos.yml` Repo Config** | Supports `profile` (`chill` / `assertive`), glob `path_filters` (skips lockfiles/`dist`), `path_instructions` (folder-specific rules), and `sequence_diagrams` toggle—auto-loaded from GitHub repos (`.aos.yml` or `.coderabbit.yaml`). |
 | **Interactive PR Chat** | Ask follow-up questions inside any run view grounded in the diff, findings, and ChromaDB guidelines—with a one-click toggle to save team preferences back to Memory. |
@@ -58,40 +60,37 @@ Instead of a single-prompt LLM demo, it coordinates specialized agents under a *
 
 ```mermaid
 flowchart TD
-    UI["React Dashboard (Vite + Tailwind)"] -->|REST + SSE| API["FastAPI Gateway"]
+    UI["React Dashboard (Vite + Tailwind)"] -->|REST + SSE| API["FastAPI Gateway (opt-in AOS_API_KEY)"]
     GH["GitHub Webhooks / PR URL"] -->|HMAC Verified| API
     API -->|Enqueue Job| Redis["Redis (Broker + Pub/Sub + Replay List)"]
     API -->|Runs / Tickets / Encrypted Settings| PG["PostgreSQL (App Tables + PostgresSaver)"]
     Redis --> Celery["Celery Worker"]
-    Celery -->|Execute StateGraph| Sup["Supervisor Agent"]
+    Celery -->|Execute StateGraph| FanOut["Parallel Fan-Out"]
 
     subgraph Orchestration ["LangGraph Multi-Agent Core"]
-        Sup -->|Delegate| Sec["Security Agent (AST + Regex + LLM)"]
-        Sup -->|Delegate| Style["Style & Perf Agent (ChromaDB RAG)"]
-        Sup -->|Delegate| Test["Test-Runner Agent (Sandboxed pytest)"]
-        Sup -->|Critical Risk / Low Confidence| HITL["HITL interrupt() Gate"]
-        Sec & Style & Test & HITL --> Sup
+        FanOut --> Sec["Security Agent (AST + Regex + Chunked LLM)"]
+        FanOut --> Style["Style & Perf Agent (ChromaDB RAG + Chunked LLM)"]
+        FanOut --> Test["Test-Runner Agent (Isolated Docker pytest)"]
+        Sec & Style & Test --> Coord["Deterministic Coordinator"]
+        Coord -->|Critical Risk| HITL["HITL interrupt() Gate"]
+        HITL -->|Command resume| Coord
     end
 
     Sec & Style <-->|Tiered Routing + Fallback| LLMs["OpenAI / Anthropic Router"]
     Style & Sec <-->|Guidelines & False Positives| Chroma["ChromaDB (Vector Store)"]
-    Sup <-->|Durable Checkpoints| PG
+    Coord <-->|Durable Checkpoints| PG
     Celery -->|Live Step Events| Redis
 ```
 
-## Blind Benchmark Results
+## Evaluation & Limitations
 
-Evaluated on **3 realistic, zero-hint multi-file PRs** containing 12 planted bugs (timing attack, IDOR, secret logging, mutable default arg, `time.sleep` in async, `yaml.load()` RCE, `%`-formatted SQLi, path traversal, missing webhook HMAC, N+1 DB query, broad `except`, and missing bounds check) plus a clean refactor control PR:
-
-| Metric | Run 1 (`gpt-4o-mini` + basic) | Run 2 (`gpt-4o-mini` + upgraded) | Run 3 (**`gpt-4o`** + upgraded) |
-| --- | :---: | :---: | :---: |
-| **Planted Bugs Caught (Recall)** | `5 / 12` (**42%**) | `10 / 12` (**83%**) | **`12 / 12` (100%)** |
-| **False Critical Security Alerts** | `1` | `0` | **`0`** |
-| **Hallucinated Missing Type Notes** | `1` | `1` | **`0`** |
-| **HITL Pause Triggered on Critical PR** | No | Yes | **Yes (`merge_risk: critical`)** |
-| **Total Runtime (all 3 PRs)** | `45s` | `39s` | **`31s`** |
-
-Deterministic static evaluation baseline (`python backend/evals/run_eval.py`): **12/12** (`precision: 1.0`, `recall: 1.0`, `f1: 1.0`, `hitl_accuracy: 1.0`).
+- **Deterministic smoke suite** (`python backend/evals/run_eval.py`): tests basic static rules (`12/12` sanity check). Because this tiny suite closely mirrors the static scanner rules, it is **not** a measure of real-world recall.
+- **Held-out baseline harness** (`python backend/evals/compare_baselines.py --dataset held_out_prs.jsonl`): compares **`single_llm`** vs. **`static_plus_llm`** vs. **`multi_agent`** on precision, recall, F1, critical HITL accuracy, and latency. No pre-baked claims are included here until evaluated on 30–50 real unseen PRs.
+- **Known limitations:**
+  - `AOS_SANDBOX_IMAGE` defaults to `python:3.11-slim`, which does not pre-install `pytest` or repo dependencies—build a runner image and set `AOS_SANDBOX_IMAGE` to execute target repo tests offline.
+  - Diff chunking caps at 8 chunks × 5,500 chars per run to control LLM token cost.
+  - Set `AOS_API_KEY` before exposing FastAPI beyond localhost.
+  - Integration tests require PostgreSQL running (`docker compose up -d`).
 
 ## Quickstart
 
@@ -140,7 +139,8 @@ Then open **http://localhost:5173** → click the **Settings** gear icon (top-ri
 - **Fernet Encryption at Rest:** API tokens saved via Settings are encrypted (`enc:v1:`) using `AOS_ENCRYPTION_KEY` or an auto-generated gitignored `.aos_key` (`0600` permissions). Raw tokens are never returned to the browser.
 - **Fail-Closed Webhooks:** `POST /webhooks/github` rejects unsigned requests (`401`) unless `ALLOW_UNSIGNED_WEBHOOKS=true` is explicitly enabled.
 - **Atomic HITL Resolution:** `POST /escalations/{id}/resolve` uses a conditional SQL `UPDATE ... WHERE id = :id AND status = 'pending'` to prevent double-click races from spawning duplicate resume workers.
-- **Subprocess Safety:** `run_sandboxed_pytest` enforces repository-root path containment, recursion guarding (`AOS_TEST_RUNNER_ACTIVE`), 30s timeout, and TTY detachment (`stdin=DEVNULL`, `start_new_session=True`).
+- **Optional API Auth (`AOS_API_KEY`):** When set, all non-public endpoints require a constant-time `Authorization: Bearer <key>` or `X-API-Key: <key>` header (`/health` and HMAC-verified `/webhooks/github` remain accessible).
+- **Subprocess & Container Safety:** External PR tests run inside an ephemeral `--network none`, `--read-only`, memory/CPU/PID-capped Docker container without mounting tokens. Local self-checks enforce repo-root path containment, recursion guarding, 30s timeout, and TTY detachment.
 - **Configurable CORS:** Allowed origins driven by `CORS_ORIGINS` in `.env` / defaults.
 
 ## API Reference
@@ -196,12 +196,13 @@ agent-orchestration-system/
 │   │   ├── runtime_settings.py   # DB overrides, token tests, model metadata guide
 │   │   ├── github.py             # Diff line parser, inline review poster, webhook HMAC
 │   │   ├── repo_config.py        # Safe .aos.yml / .coderabbit.yaml parser & path filters
+│   │   ├── sandbox.py            # Isolated --network none Docker target-PR test runner
 │   │   ├── db/                   # SQLAlchemy models, PostgresSaver, ChromaDB client
 │   │   ├── llm/router.py         # OpenAI / Anthropic factory with fallback
-│   │   ├── agents/               # State, Supervisor, Walkthrough, grounded Workers, AST/regex tools
+│   │   ├── agents/               # State, parallel fan-out graph, coordinator, chunked grounded workers
 │   │   └── worker/               # Celery app, tasks, Redis Pub/Sub & replay list
-│   ├── evals/                    # Deterministic security & HITL eval benchmark
-│   └── tests/                    # 32 unit & integration tests
+│   ├── evals/                    # Static sanity suite + held-out single-LLM vs multi-agent harness
+│   └── tests/                    # 35 unit & integration tests (DB tests require Postgres)
 └── frontend/
     └── src/                      # React 19 + Vite + Tailwind v4 dark/orange dashboard
 ```

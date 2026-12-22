@@ -127,3 +127,36 @@ def test_security_node_renumbers_colliding_llm_ids_and_drops_ungrounded():
     assert "SEC-009" in rule_ids
     assert "AI-SEC-01" in rule_ids
     assert len(findings) == 3
+
+
+def test_chunk_diff_by_file_preserves_large_multifile_prs():
+    from app.agents.workers import _chunk_diff_by_file
+
+    file_a = "diff --git a/a.py b/a.py\n" + ("+ x = 1\n" * 400)
+    file_b = "diff --git a/b.py b/b.py\n" + ("+ y = 2\n" * 400)
+    file_c = "diff --git a/c.py b/c.py\n+ z = 3\n"
+    chunks = _chunk_diff_by_file(file_a + file_b + file_c, max_chars=4000)
+    # file_a (~3.2k) gets chunk 1; file_b (~3.2k) + file_c (32B) pack cleanly into chunk 2
+    assert len(chunks) == 2
+    joined = "".join(chunks)
+    assert "diff --git a/a.py b/a.py" in joined
+    assert "diff --git a/b.py b/b.py" in joined
+    assert "diff --git a/c.py b/c.py" in joined
+
+
+def test_api_key_middleware_blocks_unauthenticated_when_configured(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.config import Settings
+    from app.main import app
+
+    monkeypatch.setattr("app.main.get_settings", lambda: Settings(aos_api_key="super-secret-test-key"))
+    with TestClient(app) as client:
+        # /health remains public
+        assert client.get("/health").status_code == 200
+        # Protected route rejects missing or wrong key
+        assert client.get("/sample-prs").status_code == 401
+        assert client.get("/sample-prs", headers={"Authorization": "Bearer wrong"}).status_code == 401
+        # Valid Bearer or X-API-Key succeeds
+        assert client.get("/sample-prs", headers={"Authorization": "Bearer super-secret-test-key"}).status_code == 200
+        assert client.get("/sample-prs", headers={"X-API-Key": "super-secret-test-key"}).status_code == 200
