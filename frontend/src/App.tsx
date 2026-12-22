@@ -252,7 +252,7 @@ export function App() {
         </aside>
 
         {/* Main Workspace */}
-        <main className="flex-1 min-w-0 px-5 sm:px-8 py-6 max-w-6xl w-full mx-auto">
+        <main className="flex-1 min-w-0 px-5 sm:px-8 py-6 max-w-7xl w-full mx-auto">
           {activeNav === "console" && (
             <TriageConsole
               runs={runs}

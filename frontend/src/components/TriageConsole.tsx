@@ -482,9 +482,9 @@ export function TriageConsole({
     );
   }
 
-  // Selected Run Detail Workspace (full width)
+  // Selected Run Detail Workspace (directly on canvas — no outer box wrapper)
   return (
-    <section className="card-flat p-6 animate-enter">
+    <div className="space-y-5 animate-enter">
       {loadingDetail && !detail ? (
         <div className="py-24 text-center text-xs text-[#8B8B95]">
           Loading review details...
@@ -586,7 +586,7 @@ export function TriageConsole({
           )}
 
           {/* Pipeline Node Strip */}
-          <div className="py-4 border-b border-[#26262C] flex items-center gap-2 overflow-x-auto">
+          <div className="py-2 flex items-center gap-2 overflow-x-auto">
             {PIPELINE_STEPS.map((step, idx) => {
               const done = completedNodes.has(step.key);
               const isPausedHere =
@@ -1031,6 +1031,6 @@ export function TriageConsole({
           </div>
         </>
       ) : null}
-    </section>
+    </div>
   );
 }

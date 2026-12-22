@@ -162,7 +162,7 @@ export function ReviewOverview({ detail, generating, onGenerate }: ReviewOvervie
   }
 
   return (
-    <div className={`my-4 rounded-lg border bg-[#1A1A1F] p-4 space-y-3 ${TONE_BORDER[badge.tone]}`}>
+    <div className={`rounded-lg border bg-[#141417] p-5 space-y-3.5 ${TONE_BORDER[badge.tone]}`}>
       {/* Header row */}
       <div className="flex items-start justify-between gap-3 flex-wrap">
         <div className="flex items-center gap-2.5 flex-wrap">
