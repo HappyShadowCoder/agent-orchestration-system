@@ -123,7 +123,18 @@ def generate_review_overview(
         raw_seq = raw_seq.removeprefix("```mermaid").removeprefix("```").removesuffix("```").strip()
         data["sequence_diagram"] = raw_seq if raw_seq.startswith("sequenceDiagram") else None
 
-    # Enforce in code (not just prompt): a partially reviewed PR can NEVER be greenlit as looks_good
+    # Enforce in code (not just prompt): failing tests or partial review cannot look green
+    test_status = (test_results or {}).get("status")
+    if test_status == "failed":
+        if data.get("verdict") in {"looks_good", "suggestions"}:
+            data["verdict"] = "action_required"
+        if data.get("merge_risk") in {"minimal", "low", "medium"}:
+            data["merge_risk"] = "high"
+        risks = list(data.get("key_risks") or [])
+        if not any("test" in r.lower() and "fail" in r.lower() for r in risks):
+            risks.insert(0, "Target repository test suite failed.")
+        data["key_risks"] = risks[:5]
+
     from app.agents.workers import _chunk_diff_by_file
 
     _, worker_omitted = _chunk_diff_by_file(diff_text)

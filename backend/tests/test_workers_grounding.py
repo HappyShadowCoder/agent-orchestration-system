@@ -189,3 +189,12 @@ def test_partial_review_cannot_be_marked_looks_good():
     assert data["verdict"] == "suggestions"
     assert data["merge_risk"] != "minimal"
     assert any("partial review" in r.lower() for r in data["key_risks"])
+
+    # Failing tests must force action_required and at least high merge risk
+    with patch("app.agents.supervisor.get_worker_llm", return_value=_mock_llm(fake_overview)):
+        failed_data = generate_review_overview(
+            "Small PR", "+ x = 1\n", [], [], test_results={"status": "failed"}
+        )
+    assert failed_data["verdict"] == "action_required"
+    assert failed_data["merge_risk"] == "high"
+    assert any("test" in r.lower() and "fail" in r.lower() for r in failed_data["key_risks"])
